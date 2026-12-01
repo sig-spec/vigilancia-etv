@@ -12,9 +12,9 @@ PAL = ['#c0392b', '#2a6f97', '#7d3c98', '#d26a1c', '#16a085', '#8d6e63', '#b8860
 
 def mapa_base(centro=(2.1, -72.4), zoom=8):
     m = folium.Map(location=centro, zoom_start=zoom, tiles=None, control_scale=True, prefer_canvas=True)
+    folium.TileLayer('OpenStreetMap', name='OpenStreetMap').add_to(m)  # mapa base por defecto
     folium.TileLayer(tiles='https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-                     attr='Esri', name='Mapa claro', max_zoom=16).add_to(m)
-    folium.TileLayer('OpenStreetMap', name='OpenStreetMap', show=False).add_to(m)
+                     attr='Esri', name='Mapa claro', max_zoom=16, show=False).add_to(m)
     folium.TileLayer(tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
                      attr='Esri', name='Satélite', show=False).add_to(m)
     Fullscreen(title='Pantalla completa', title_cancel='Salir').add_to(m)
