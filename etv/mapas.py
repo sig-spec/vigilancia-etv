@@ -98,8 +98,9 @@ def leyenda(m, titulo, puntos=(), lineas=(), poligonos=(), nota=''):
         filas.append(f'<div><span style="display:inline-block;width:14px;height:10px;background:{c};border:1px solid #8a9bb0;margin-right:6px"></span>{t}</div>')
     if nota:
         filas.append(f'<div style="color:{GRIS};margin-top:4px;max-width:200px">{nota}</div>')
+    cuerpo = ''.join(filas)
     html = ('<div style="position:absolute;bottom:34px;left:10px;z-index:9999;background:rgba(255,255,255,.95);padding:8px 10px;'
-            'border:1px solid #c9d3de;border-radius:6px;font:12px Segoe UI,Arial,sans-serif;color:#102a43;line-height:1.5">' + ''.join(filas) + '</div>')
+            'border:1px solid #c9d3de;border-radius:6px;font:12px Segoe UI,Arial,sans-serif;color:#102a43;line-height:1.5">' + cuerpo + '</div>')
     m.get_root().html.add_child(folium.Element(html))
 
 
