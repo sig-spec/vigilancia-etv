@@ -1271,11 +1271,173 @@ def orden_sector(s):
     return (0, int(s)) if str(s).isdigit() else (1, str(s))
 
 
+def ovi_periodo(ov, anio):
+    """Revisiones de ovitrampa del año elegido; si ese año no tiene revisiones, todas."""
+    if anio and len(ov):
+        x = ov[ov.fecha.str[:4] == str(anio)]
+        if len(x):
+            return x, str(anio)
+    return ov, 'todo el periodo'
+
+
+def resumen_trampas(ov):
+    if not len(ov):
+        return pd.DataFrame(columns=['id', 'lat', 'lon', 'barrio', 'tipo', 'n', 'pos', 'huevos', 'f1', 'f2'])
+    return ov.sort_values('fecha').groupby('id').agg(lat=('lat', 'last'), lon=('lon', 'last'), barrio=('barrio', 'last'), tipo=('tipo', 'last'),
+                                                     n=('pos', 'size'), pos=('pos', 'sum'), huevos=('huevos', 'sum'),
+                                                     f1=('fecha', 'min'), f2=('fecha', 'max')).reset_index()
+
+
+def capa_ovitrampas(m, ov, anio, nombre='Ovitrampas', show=True):
+    ov, _ = ovi_periodo(ov, anio)
+    tr = resumen_trampas(ov)
+    if not len(tr):
+        return tr
+    g = folium.FeatureGroup(name=nombre, show=show)
+    for p in tr.itertuples():
+        v = p.pos / p.n * 100
+        folium.CircleMarker((p.lat, p.lon), radius=5.5, color='#7d3c98', weight=2, fill=True, fill_color=C.col_ipo(v), fill_opacity=1,
+                            tooltip=f'<b>Ovitrampa {p.id}</b> · {p.barrio or ""}<br>{p.tipo or ""}<br>Revisiones: {p.n} · positivas: {int(p.pos)}<br>'
+                                    f'<b>IPO {v:.0f} %</b> · huevos: {C.fmt(p.huevos)}<br>{p.f1} a {p.f2}').add_to(g)
+    g.add_to(m)
+    return tr
+
+
+def detalle_sector(mun, s, nombre, fc, T, asig, ev, anio, an):
+    """Ficha de un sector: indicadores, mapa con manzanas, casos y ovitrampas, tablas y series."""
+    fila = T[T._s == s].iloc[0]
+    feat = next(f for f in fc['features'] if f['properties']['sector'] == s)
+    info = C.EV[ev]
+    fv = lambda v, nd=1: 's/d' if v is None or pd.isna(v) else C.fmt(v, 0 if float(v).is_integer() else nd)
+    cs_all = CASOS.loc[asig['casos'][asig['casos'] == s].index]
+    cs_all = cs_all[cs_all.ev == ev]
+    cs = cs_all[cs_all.anio == anio] if anio else cs_all
+    ov_all = OVI.loc[asig['ovi'][asig['ovi'] == s].index] if len(asig['ovi']) else OVI.iloc[:0]
+    ov, per_ov = ovi_periodo(ov_all, anio)
+    lv = LARV.loc[asig['larv'][asig['larv'] == s].index] if len(asig['larv']) else LARV.iloc[:0]
+    ag = AGO.loc[asig['ago'][asig['ago'] == s].index] if len(asig['ago']) else AGO.iloc[:0]
+    ipo = ov.pos.mean() * 100 if len(ov) else None
+
+    k = st.columns(6)
+    kpi(k[0], fv(fila['Viviendas']), f"Viviendas · {fv(fila['Manzanas'])} manzanas · {fv(fila['Área (ha)'])} ha")
+    kpi(k[1], fv(fila['Población 2026']), 'Población 2026 (manzanas DANE)')
+    kpi(k[2], fv(fila['Casos']), f"Casos de {info['nombre'].lower()} {anio or '(todos los años)'} · {fv(fila['Casos x 1.000 hab.'], 2)} por 1.000 hab.", info['color'])
+    kpi(k[3], (fv(ipo) + ' %') if ipo is not None else 's/d', f"IPO ovitrampas ({per_ov}) · {C.fmt(ov.id.nunique())} trampas, {C.fmt(len(ov))} revisiones",
+        C.col_ipo(ipo) if ipo is not None else M.AZUL)
+    kpi(k[4], fv(fila['Breteau']), f"Índice de Breteau ({fv(fila['Visitas encuesta'])} visitas)", '#b23a48')
+    kpi(k[5], (fv(fila['AGO positivas %']) + ' %') if pd.notna(fila['AGO positivas %']) else 's/d',
+        f"Trampas AGO positivas ({fv(fila['Inspecciones AGO'])} inspecciones)", '#7d3c98')
+    if fila['Barrios']:
+        st.caption('Barrios: ' + fila['Barrios'])
+
+    # manzanas del sector y casos por manzana
+    mz = {'type': 'FeatureCollection', 'features': [dict(f, properties={**f['properties'], '_k': i}) for i, f in enumerate(
+        f for f in REF.get('manzanas_sector', {}).get('features', []) if f['properties']['mun'] == mun and f['properties']['sector'] == s)]}
+    ixm = C.Lugares._indice_pol(C.Lugares, mz, '_k') if mz['features'] else []
+    por_mz = {}
+    for la, lo in zip(cs.lat, cs.lon):
+        k_ = sector_de(ixm, la, lo)
+        if k_ is not None:
+            por_mz[k_] = por_mz.get(k_, 0) + 1
+    mx = max(por_mz.values()) if por_mz else 1
+
+    m = M.mapa_base(zoom=16)
+    otros = {'type': 'FeatureCollection', 'features': [f for f in fc['features'] if f['properties']['sector'] != s]}
+    if otros['features']:
+        folium.GeoJson(otros, name='Otros sectores', style_function=lambda f: {'color': '#8a9bb0', 'weight': 1, 'fillColor': '#eef2f7', 'fillOpacity': .3},
+                       tooltip=folium.GeoJsonTooltip(['nombre'], labels=False)).add_to(m)
+    if mz['features']:
+        M.coropleta(m, mz, lambda p: por_mz.get(p['_k'], 0), lambda v: '#f4f7fb' if not v else C.mezclar('#ffffff', info['color'], .3 + .7 * v / mx),
+                    lambda p, v: f"<b>Manzana {p['manzana']}</b> · {p['barrio']}<br>Viviendas: {fv(pd.to_numeric(p.get('viviendas'), errors='coerce'))}<br>Casos: <b>{v}</b>",
+                    'Casos por manzana', opac=.75)
+    folium.GeoJson(feat, name=nombre, style_function=lambda f: {'color': M.AZUL, 'weight': 3.5, 'fill': False}, interactive=False).add_to(m)
+    M.capas_ref(m, GEO, REF, encendidas=('bar',), excluir=('ver', 'sec', 'mzs', 'cab', 'muni'))
+    g = folium.FeatureGroup(name=f'Casos de {info["nombre"].lower()}')
+    for r in cs.itertuples():
+        folium.CircleMarker((r.lat, r.lon), radius=3.5, color='#102a43', weight=.6, fill=True, fill_color=info['color'], fill_opacity=1,
+                            tooltip=f'{r.anio} SE {r.sem}').add_to(g)
+    g.add_to(m)
+    tr = capa_ovitrampas(m, ov_all, anio)
+    if len(ag):
+        ga = folium.FeatureGroup(name='Trampas AGO')
+        for r in ag[ag.insp == 1].itertuples():
+            folium.CircleMarker((r.lat, r.lon), radius=5, color='#102a43', weight=1.5, fill=True, fill_color='#b23a48' if r.pos == 1 else '#2f7d4f',
+                                fill_opacity=.9, tooltip=f'AGO {r.codigo} · {r.fecha} · {"positiva" if r.pos == 1 else "negativa"}').add_to(ga)
+        ga.add_to(m)
+    if len(lv):
+        gl = folium.FeatureGroup(name='Encuesta larvaria', show=False)
+        P_ = lv[[f'P{i}' for i in range(6)]].fillna(0).sum(axis=1)
+        for (la, lo), p_ in zip(zip(lv.lat, lv.lon), P_):
+            folium.CircleMarker((la, lo), radius=2.5, weight=0, fill=True, fill_color='#d26a1c' if p_ else '#9cc9a5', fill_opacity=.9).add_to(gl)
+        gl.add_to(m)
+    M.leyenda(m, nombre, puntos=[(info['color'], f'Caso de {info["nombre"].lower()}'), ('#7d3c98', 'Ovitrampa (relleno según IPO)')]
+              + ([('#b23a48', 'AGO positiva'), ('#2f7d4f', 'AGO negativa')] if len(ag) else []),
+              lineas=[(M.AZUL, 'Límite del sector'), ('#3b76fb', 'Barrio')],
+              poligonos=[(C.mezclar('#ffffff', info['color'], .5), 'Manzana con casos (más oscuro = más casos)'), ('#f4f7fb', 'Manzana sin casos'),
+                         ('#eef2f7', 'Otros sectores')],
+              nota='Relleno de la ovitrampa: verde 0 %, amarillo 1–20 %, naranja 21–60 %, rojo más de 60 %.')
+    m.fit_bounds(M.limites({'features': [feat]}))
+    c1, c2 = st.columns([1.6, 1])
+    with c1:
+        ver_mapa(m, 620, f'm_sec_{s}')
+    with c2:
+        t1, t2 = st.tabs([f'Ovitrampas ({len(tr)})', f'Manzanas ({len(mz["features"])})'])
+        with t1:
+            if len(tr):
+                to = tr.assign(IPO=(tr.pos / tr.n * 100).round(1)).rename(columns={'id': 'Trampa', 'barrio': 'Barrio', 'tipo': 'Predio', 'n': 'Revisiones',
+                                                                                 'pos': 'Positivas', 'huevos': 'Huevos', 'f2': 'Última revisión'})
+                to = to[['Trampa', 'Barrio', 'Predio', 'Revisiones', 'Positivas', 'IPO', 'Huevos', 'Última revisión']].sort_values('IPO', ascending=False)
+                st.dataframe(to, hide_index=True, width='stretch', height=520,
+                             column_config={'IPO': st.column_config.ProgressColumn('IPO %', format='%.1f', min_value=0, max_value=100)})
+                st.download_button('⬇ Ovitrampas del sector (CSV)', to.to_csv(index=False, sep=';').encode('utf-8-sig'), f'ovitrampas_{C.norm(mun)}_{s}.csv')
+                st.caption(f'Periodo: {per_ov}.')
+            else:
+                st.info('No hay ovitrampas con coordenadas dentro de este sector.')
+        with t2:
+            tm = pd.DataFrame([{'Barrio': f['properties']['barrio'], 'Manzana': f['properties']['manzana'],
+                                'Viviendas': pd.to_numeric(f['properties'].get('viviendas'), errors='coerce'), 'Casos': por_mz.get(f['properties']['_k'], 0)}
+                               for f in mz['features']])
+            if len(tm):
+                tm.loc[tm.Viviendas > 1000, 'Viviendas'] = None
+                tm = tm.sort_values(['Casos', 'Barrio'], ascending=[False, True])
+                st.dataframe(tm, hide_index=True, width='stretch', height=520,
+                             column_config={'Casos': st.column_config.ProgressColumn('Casos', format='%d', min_value=0, max_value=max(1, int(tm.Casos.max())))})
+                st.download_button('⬇ Manzanas del sector (CSV)', tm.to_csv(index=False, sep=';').encode('utf-8-sig'), f'manzanas_{C.norm(mun)}_{s}.csv')
+            else:
+                st.info('Este sector no tiene manzanas en la capa de manzanas por sector.')
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        ya = cs_all.groupby('anio').size().reindex(an, fill_value=0)
+        fig = go.Figure(go.Bar(x=[str(x) for x in an], y=ya.values, text=ya.values, textposition='outside',
+                               marker_color=[info['color'] if x == anio else C.mezclar('#ffffff', info['color'], .5) for x in an]))
+        grafico(M.estilo_fig(fig, f'{info["nombre"]} por año en el sector', 300), f'sector_{s}_anios')
+    with c2:
+        if anio:
+            sw = cs.groupby('sem').size().reindex(range(1, 54), fill_value=0)
+            fig = go.Figure(go.Bar(x=list(sw.index), y=sw.values, marker_color=info['color']))
+            grafico(M.estilo_fig(fig, f'Casos por semana, {anio}', 300), f'sector_{s}_semanas')
+        else:
+            st.caption('Elija un año para ver la curva por semana.')
+    with c3:
+        if len(ov_all):
+            mm = ov_all[ov_all.fecha != ''].groupby(ov_all.fecha.str[:7]).agg(n=('pos', 'size'), pos=('pos', 'sum'), h=('huevos', 'sum'))
+            fig = go.Figure([go.Bar(x=mm.index, y=mm.h, name='Huevos', marker_color=C.mezclar('#ffffff', '#d26a1c', .55), yaxis='y2'),
+                             go.Scatter(x=mm.index, y=(mm.pos / mm.n * 100).round(1), name='IPO %', mode='lines+markers', line=dict(color='#7d3c98', width=2.4))])
+            fig.update_layout(yaxis=dict(title='IPO %', range=[0, 100]), yaxis2=dict(title='Huevos', overlaying='y', side='right', showgrid=False))
+            grafico(M.estilo_fig(fig, 'Ovitrampas del sector por mes', 300), f'sector_{s}_ipo')
+        else:
+            st.caption('Sin revisiones de ovitrampas con coordenadas en este sector.')
+
+
 def pagina_sectores():
     st.markdown('### Sectores ETV por municipio')
-    c = st.columns([1.3, 1.1, 1, 1.6])
+    c = st.columns([1.3, 1.1, 1.1, .9, 1.5])
     mun = c[0].selectbox('Municipio', [m_['nombre'] for m_ in C.MUNS], key='s_mun')
     fc, idx = sectores_mun(mun)
+    secs = sorted((f['properties']['sector'] for f in fc['features']), key=orden_sector)
+    nom_sec = {f['properties']['sector']: f['properties'].get('nombre') or f"Sector {f['properties']['sector']}" for f in fc['features']}
+    sector = c[1].selectbox('Sector', ['Todos'] + secs, format_func=lambda s: 'Todos los sectores' if s == 'Todos' else nom_sec[s],
+                            key=f's_sec_{C.norm(mun)}', disabled=not secs)
     if not fc['features']:
         st.info(f'{mun} no tiene sectorización ETV en la geodatabase. Si la tienen, envíen la capa de sectores (y de manzanas por sector) para agregarla.')
         m = M.mapa_base()
@@ -1285,13 +1447,13 @@ def pagina_sectores():
         ver_mapa(m, 520, 'm_sec0')
         return
     evp = [e for e in C.EV if (CASOS.ev == e).any()]
-    ev = c[1].selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=lambda e: C.EV[e]['nombre'], key='s_ev')
+    ev = c[2].selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=lambda e: C.EV[e]['nombre'], key='s_ev')
     an = anios_ev(ev)
-    anio = c[2].selectbox('Año', ['Todos'] + [str(x) for x in reversed(an)], index=1 if an else 0, key='s_an')
+    anio = c[3].selectbox('Año', ['Todos'] + [str(x) for x in reversed(an)], index=1 if an else 0, key='s_an')
     anio = None if anio == 'Todos' else int(anio)
     INDS = {'casos': 'Casos del evento', 'tasa': 'Casos por 1.000 hab.', 'viv': 'Viviendas', 'pob': 'Población 2026',
             'ipo': 'IPO ovitrampas (%)', 'ib': 'Índice de Breteau', 'ago': 'Trampas AGO positivas (%)'}
-    ind = c[3].selectbox('Colorear sectores por', list(INDS), format_func=INDS.get, key='s_ind')
+    ind = c[4].selectbox('Colorear sectores por', list(INDS), format_func=INDS.get, key='s_ind', disabled=sector != 'Todos')
     asig = asignar_sectores(mun, Almacen.version())
 
     # manzanas por sector: viviendas, manzanas y barrios
@@ -1340,6 +1502,14 @@ def pagina_sectores():
             return '#f4f7fb'
         return C.mezclar('#ffffff', base, [.3, .55, .8, 1][next((i for i, q in enumerate(cortes) if v <= q), 3)])
 
+    if sector != 'Todos':
+        detalle_sector(mun, sector, nom_sec[sector], fc, T, asig, ev, anio, an)
+        st.markdown('#### Comparación con los demás sectores')
+        Tm = T.drop(columns='_s')
+        st.dataframe(Tm.style.apply(lambda r: ['background-color:#d8e8f7' if r['Sector'] == nom_sec[sector] else '' for _ in r], axis=1),
+                     hide_index=True, width='stretch')
+        st.download_button('⬇ Tabla por sector (CSV)', Tm.to_csv(index=False, sep=';').encode('utf-8-sig'), f'sectores_{C.norm(mun)}.csv')
+        return
     k = st.columns(5)
     kpi(k[0], C.fmt(len(T)), 'Sectores ETV')
     kpi(k[1], C.fmt(T.Viviendas.sum()), f'Viviendas en {C.fmt(T.Manzanas.sum())} manzanas')
@@ -1360,6 +1530,7 @@ def pagina_sectores():
         folium.GeoJson(mz_fc, name='Manzanas por sector', style_function=lambda f: {'color': '#455a64', 'weight': .6, 'fill': False},
                        tooltip=folium.GeoJsonTooltip(['sector', 'barrio', 'manzana', 'viviendas'], aliases=['Sector', 'Barrio', 'Manzana', 'Viviendas'])).add_to(m)
     M.capas_ref(m, GEO, REF, encendidas=('muni', 'bar'), excluir=('ver', 'sec', 'mzs', 'cab'))
+    capa_ovitrampas(m, OVI.loc[asig['ovi'].dropna().index] if len(asig['ovi']) else OVI.iloc[:0], anio)
     for f in fc['features']:
         an_ = M.anillos(f['geometry'])[0]
         la = sum(y for _, y in an_) / len(an_)
@@ -1371,7 +1542,7 @@ def pagina_sectores():
     for i, q in enumerate(cortes):
         pol.append((C.mezclar('#ffffff', base, [.3, .55, .8, 1][i]), f'{C.fmt(prev, 1)}–{C.fmt(q, 1)}'))
         prev = q
-    M.leyenda(m, INDS[ind], lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio'), ('#455a64', 'Manzana')],
+    M.leyenda(m, INDS[ind], puntos=[('#7d3c98', 'Ovitrampa (relleno según IPO)')], lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio'), ('#455a64', 'Manzana')],
               poligonos=pol + [('#f4f7fb', '0'), ('#e6ebf1', 'Sin dato')])
     m.fit_bounds(M.limites(fc))
     c1, c2 = st.columns([1.6, 1])
