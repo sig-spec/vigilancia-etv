@@ -54,7 +54,7 @@ def capas_ref(m, geo, ref, encendidas=('muni', 'cab'), excluir=(), pesadas=()):
                        style_function=lambda f: {'color': '#6b7f95', 'weight': .8, 'fill': False, 'dashArray': '3 3'},
                        tooltip=folium.GeoJsonTooltip(['nombre', 'mun'], aliases=['Vereda', 'Municipio'])).add_to(m)
     if 'bar' not in excluir:
-        folium.GeoJson(ref.get('barrios') or geo['barrios'], name='Barrios (San José, El Retorno, Calamar)', show='bar' in encendidas,
+        folium.GeoJson(ref.get('barrios') or geo['barrios'], name='Barrios (cabeceras municipales)', show='bar' in encendidas,
                        style_function=lambda f: {'color': '#3b76fb', 'weight': 1.2, 'fill': False},
                        tooltip=folium.GeoJsonTooltip(['barrio', 'mun'] if ref.get('barrios') else ['nombre'],
                                                      aliases=['Barrio', 'Municipio'] if ref.get('barrios') else ['Barrio'])).add_to(m)

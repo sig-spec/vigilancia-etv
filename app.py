@@ -148,7 +148,8 @@ def _ampliar_barrios(geo, capas, centroides):
     for i, f in enumerate(nuevos):
         p = f['properties']
         feats.append({'type': 'Feature', 'geometry': f['geometry'],
-                      'properties': {'id': f"B:{C.norm(p['mun'])}|{C.norm(p['barrio'])}", 'nombre': p['barrio'], 'mun': p['mun'], 'pob': round(pob.get(i, 0))}})
+                      'properties': {'id': f"B:{C.norm(p['mun'])}|{C.norm(p['barrio'])}", 'nombre': p['barrio'], 'mun': p['mun'],
+                                     'pob': round(p['pob']) if p.get('pob') else round(pob.get(i, 0))}})
     return {**geo, 'barrios': {'type': 'FeatureCollection', 'features': feats}}
 
 
@@ -306,7 +307,7 @@ def pagina_tablero():
         return f"<b>{p['nombre']}</b><br>{u.get('tipo', '')} · {u.get('mun', '')}<br>Casos: <b>{v or 0}</b>{extra}"
     filtro_mun = (lambda p: (LUG.unidades.get(p['id'], {}).get('mun') == mun)) if mun else (lambda p: True)
     M.coropleta(m, GEO['veredas'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Veredas')
-    M.coropleta(m, GEO['barrios'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Barrios (San José, El Retorno, Calamar)')
+    M.coropleta(m, GEO['barrios'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Barrios (cabeceras municipales)')
     M.capas_ref(m, GEO, REF, encendidas=('muni',), excluir=('ver', 'bar', 'cab'))
     gcab = folium.FeatureGroup(name='Cabeceras (casos sin barrio)')
     for uid, u in LUG.unidades.items():
@@ -497,7 +498,16 @@ def pagina_analisis():
         anio = None if anio == 'Todos' else int(anio)
         s1, s2 = c[2].slider('Semanas', 1, 53, (1, 53), key='a_se')
         aprox = c[4].toggle('Ubicar sin coordenadas', value=False, help='Pone los casos sin coordenadas en el centro de su barrio o vereda', key='a_ap')
+        mun_a = st.selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='a_mun')
         pts, sin_c, n_aprox = puntos(ev, anio, s1, s2, aprox)
+        if mun_a != 'Todos' and len(pts):
+            mm = pts.u.map(LUG.mun_de_unidad)
+            vac = mm.isin(['', None]) | mm.isna()
+            if vac.any():
+                mm[vac] = [LUG.punto(la, lo)[0] for la, lo in zip(pts.lat[vac], pts.lon[vac])]
+            pts = pts[mm == mun_a].reset_index(drop=True)
+        if mun_a != 'Todos' and not len(pts):
+            st.info(f'No hay registros con ubicación en {mun_a} para este filtro.')
         col = color_ev(ev)
         sub = f'{anio or "Todos los años"} · SE {s1}–{s2}'
         if tipo == 'buffer':
@@ -526,7 +536,7 @@ def pagina_analisis():
         an_tasa_vereda(ev, None if anio == 'Promedio anual' else int(anio), s1, s2, pmin)
     elif tipo == 'tasa':
         c = st.columns([1.3, 1.2, 1, 1.6])
-        mun = c[0].selectbox('Municipio', ['San José del Guaviare', 'El Retorno', 'Calamar'], key='a_tmu')
+        mun = c[0].selectbox('Municipio', [m_['nombre'] for m_ in C.MUNS], key='a_tmu')
         evp = [e for e in C.EV if (CASOS.ev == e).any()]
         ev = c[1].selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=nombre_ev, key='a_tev')
         an = anios_ev(ev)
@@ -721,12 +731,50 @@ def an_calor(pts, rad, nombre, sub):
         st.caption(f'{C.fmt(len(pts))} casos en el mapa. El suavizado está en píxeles: al acercar el mapa la mancha se hace más precisa.')
 
 
+def encuadrar_casco(m, mun, puntos=None, pad=0.003):
+    """Encuadra el mapa: en el municipio elegido (sus puntos, sus barrios o su cabecera); con 'Todos', donde hay más puntos."""
+    if mun and mun != 'Todos':
+        if puntos is not None and len(puntos):
+            M.encuadrar(m, puntos, pad)
+            return
+        fc = barrios_mun(mun)
+        if fc['features']:
+            m.fit_bounds(M.limites(fc))
+            return
+        ll = next((u['ll'] for u in LUG.unidades.values() if u.get('tipo') == 'Cabecera' and u['mun'] == mun), None)
+        if ll:
+            m.fit_bounds([[ll[0] - .012, ll[1] - .014], [ll[0] + .012, ll[1] + .014]])
+            return
+    if puntos is not None and len(puntos):
+        M.encuadrar(m, puntos, pad)
+    else:
+        m.fit_bounds(M.limites(barrios_mun('San José del Guaviare')))
+
+
+def manzanas_mun(m, mun):
+    """Manzanas DANE del municipio elegido (visibles): sirven de referencia donde no hay capa de barrios, como en Miraflores."""
+    if not mun or mun == 'Todos' or not REF.get('manzanas_dane'):
+        return
+    fc = {'type': 'FeatureCollection', 'features': [f for f in REF['manzanas_dane']['features'] if f['properties'].get('mun') == mun]}
+    if fc['features']:
+        folium.GeoJson(fc, name=f'Manzanas DANE {mun}', style_function=lambda f: {'color': '#8a9bb0', 'weight': .6, 'fillColor': '#c9d3de', 'fillOpacity': .25},
+                       tooltip=folium.GeoJsonTooltip(['cod', 'zona', 'viv', 'pob'], aliases=['Manzana DANE', 'Zona', 'Viviendas', 'Población 2026'])).add_to(m)
+
+
+def sin_datos_mun(mun, que):
+    if mun and mun != 'Todos':
+        st.info(f'No hay {que} de {mun} en el periodo elegido. El mapa muestra el casco urbano de {mun} con sus capas de referencia.')
+
+
 def barrios_mun(mun):
     return {'type': 'FeatureCollection', 'features': [f for f in GEO['barrios']['features'] if f['properties'].get('mun') == mun]}
 
 
 def an_tasa(anio, s1, s2, mun='San José del Guaviare', ev='dengue'):
     FC = barrios_mun(mun)
+    if not FC['features']:
+        st.warning(f'No hay capa de barrios de {mun}. Use la incidencia por vereda.')
+        return
     d = CASOS[(CASOS.ev == ev) & CASOS.u.str.startswith('B:') & CASOS['sem'].between(s1, s2) & ((CASOS.anio == anio) if anio else True)]
     c = d.groupby('u').size().to_dict()
     n_an = 1 if anio else max(1, len(anios_ev(ev)))
@@ -922,7 +970,7 @@ def seccion_ovitrampas():
     c = st.columns([2.5, 1.2])
     d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(meses[0], meses[-1]), key='o_per') if len(meses) > 1 else (meses[0], meses[0])
     muns = sorted(m_ for m_ in o.mun.dropna().unique() if m_)
-    mun = c[1].selectbox('Municipio', ['Todos'] + muns, key='o_mun')
+    mun = c[1].selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='o_mun')
     coords = o.dropna(subset=['lat', 'lon']).groupby('id').last()[['lat', 'lon', 'barrio', 'tipo', 'mun']]
     r = o[(o.fecha.str[:7] >= d1) & (o.fecha.str[:7] <= d2) & ((o.mun == mun) if mun != 'Todos' else True)]
     n, pos, hv = len(r), int(r.pos.sum()), float(r.huevos.sum())
@@ -943,10 +991,15 @@ def seccion_ovitrampas():
                                                f'<b>IPO {v:.1f} %</b> · huevos: {C.fmt(p.huevos)}', max_width=260)).add_to(g)
     g.add_to(m)
     M.leyenda(m, 'IPO de la trampa', puntos=[(c_, t) for t, _, c_ in C.CLASES_IPO], lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')])
-    if len(pt):
+    if len(pt) and mun == 'Todos':
         gm = pt.groupby('mun').size()
-        sub = pt if mun != 'Todos' or not len(gm) else pt[pt.mun == gm.idxmax()]
-        M.encuadrar(m, list(zip(sub.lat, sub.lon)), 0.003)
+        sub = pt[pt.mun == gm.idxmax()] if len(gm) else pt
+        encuadrar_casco(m, 'Todos', list(zip(sub.lat, sub.lon)))
+    else:
+        manzanas_mun(m, mun)
+        encuadrar_casco(m, mun, list(zip(pt.lat, pt.lon)) if len(pt) else None)
+    if not len(r):
+        sin_datos_mun(mun, 'revisiones de ovitrampas')
     c1, c2 = st.columns([1.7, 1])
     with c1:
         ver_mapa(m, 560, 'm_ovi')
@@ -981,7 +1034,7 @@ def seccion_ago():
     meses = sorted(a.fecha.str[:7].unique())
     c = st.columns([2.5, 1.2])
     d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(meses[0], meses[-1]), key='g_per') if len(meses) > 1 else (meses[0], meses[0])
-    mun = c[1].selectbox('Municipio', ['Todos'] + sorted(x for x in a.mun.unique() if x), key='g_mun')
+    mun = c[1].selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='g_mun')
     r = a[(a.fecha.str[:7] >= d1) & (a.fecha.str[:7] <= d2) & ((a.mun == mun) if mun != 'Todos' else True)].copy()
     r['aedes'] = r.aedes1.fillna(0) + r.aedes2.fillna(0)
     r['trampa'] = r.mun + '|' + r.codigo.astype(str)
@@ -1015,10 +1068,15 @@ def seccion_ago():
     g.add_to(m)
     M.leyenda(m, 'Trampas AGO', puntos=[('#b23a48', 'Positiva (tamaño según Aedes)'), ('#2f7d4f', 'Negativa'), ('#8a9bb0', 'Sin inspección en el periodo')],
               lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')])
-    if len(ult):
+    if len(ult) and mun == 'Todos':
         gm = ult.groupby('mun').size()
-        sub = ult if mun != 'Todos' else ult[ult.mun == gm.idxmax()]
-        M.encuadrar(m, list(zip(sub.lat, sub.lon)), 0.002)
+        sub = ult[ult.mun == gm.idxmax()]
+        encuadrar_casco(m, 'Todos', list(zip(sub.lat, sub.lon)), 0.002)
+    else:
+        manzanas_mun(m, mun)
+        encuadrar_casco(m, mun, list(zip(ult.lat, ult.lon)) if len(ult) else None, 0.002)
+    if not len(r):
+        sin_datos_mun(mun, 'registros de trampas AGO')
     c1, c2 = st.columns([1.7, 1])
     with c1:
         ver_mapa(m, 560, 'm_ago')
@@ -1061,7 +1119,7 @@ def pagina_encuesta():
     c = st.columns([2.5, 1.2])
     d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(ini, meses[-1]), key='e_per') if len(meses) > 1 else (meses[0], meses[0])
     muns = sorted(x for x in L_.mun_n.unique() if x)
-    mun = c[1].selectbox('Municipio', ['Todos'] + muns, key='e_mun')
+    mun = c[1].selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='e_mun')
     r = L_[(L_.fecha.str[:7] >= d1) & (L_.fecha.str[:7] <= d2) & ((L_.mun_n == mun) if mun != 'Todos' else True)]
     fb = FEB[(FEB.ini.str[:7] >= d1) & (FEB.ini.str[:7] <= d2) & ((FEB.mun_n == mun) if mun != 'Todos' else True)] if len(FEB) else FEB
     X = C.indices_larv(r)
@@ -1105,7 +1163,10 @@ def pagina_encuesta():
                       ('#7d3c98', 'Paciente con síntomas')],
               lineas=[(M.AZUL, 'Límite municipal')],
               poligonos=[(c_, 'Breteau ' + t) for t, c_ in C.CLASES_BRETEAU] + [('#eef2f7', 'Menos de 10 visitas')])
-    m.fit_bounds(M.limites(barrios_mun(mun if mun in ('El Retorno', 'Calamar') else 'San José del Guaviare')))
+    manzanas_mun(m, mun)
+    encuadrar_casco(m, mun if mun != 'Todos' else 'San José del Guaviare')
+    if not len(r):
+        sin_datos_mun(mun, 'visitas de encuesta larvaria')
     c1, c2 = st.columns([1.7, 1])
     with c1:
         ver_mapa(m, 580, 'm_larv')
@@ -1121,7 +1182,10 @@ def pagina_encuesta():
                 tl.append({'Barrio / vereda': nm, 'Visitas': x['n'], 'Positivas': x['pos'], 'IV %': round(x['iv'] or 0, 1),
                            'Breteau': round(x['ib'] or 0, 1), 'Pupas': int(x['pup'])})
         tdf = pd.DataFrame(tl).sort_values('Breteau', ascending=False) if tl else pd.DataFrame()
-        st.dataframe(tdf, hide_index=True, width='stretch', height=540)
+        if len(tdf):
+            st.dataframe(tdf, hide_index=True, width='stretch', height=540)
+        else:
+            st.caption('Sin barrios o veredas con 5 o más visitas en este filtro.')
     c1, c2 = st.columns([1.6, 1])
     with c1:
         mm = {k_: C.indices_larv(g) for k_, g in r.groupby(r.fecha.str[:7])}
@@ -1149,7 +1213,7 @@ def pagina_encuesta():
 # =============================================================== 5. VISOR DE CAPAS
 CAPAS_VISOR = {
     'muni': 'Límites municipales', 'cab': 'Cabeceras municipales', 'ver': 'Veredas (límite)', 'vert': 'Veredas: población y territorio', 'resg': 'Resguardos indígenas', 'rios': 'Ríos (drenaje doble)',
-    'bar': 'Barrios (San José, El Retorno, Calamar)', 'sec': 'Sectores ETV', 'mzs': 'Manzanas por sector ETV',
+    'bar': 'Barrios (cabeceras municipales)', 'sec': 'Sectores ETV', 'mzs': 'Manzanas por sector ETV',
     'manz': 'Manzanas DANE con población 2026', 'ipm': 'Vulnerabilidad IPM por manzana', 'pred': 'Predios rurales (catastro, San José)',
 }
 
