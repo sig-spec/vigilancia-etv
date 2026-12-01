@@ -965,18 +965,59 @@ def pagina_aedes():
     seccion_ovitrampas() if sec == 'ovi' else seccion_ago()
 
 
+@st.cache_data(show_spinner=False)
+def sector_registros(tipo, version):
+    """Sector ETV ('Sector N') de cada registro de ovitrampa o AGO con coordenadas, en los municipios con sectorización."""
+    out = []
+    for m_ in C.MUNS:
+        fc, _ = sectores_mun(m_['nombre'])
+        if not fc['features']:
+            continue
+        nom = {f['properties']['sector']: f['properties'].get('nombre') or f"Sector {f['properties']['sector']}" for f in fc['features']}
+        s = asignar_sectores(m_['nombre'], version)[tipo].dropna()
+        out.append(s.map(nom))
+    return pd.concat(out) if out else pd.Series(dtype=object)
+
+
+def filtro_sector(col, mun, clave):
+    """Selector de sector (solo si el municipio tiene sectorización)."""
+    fc, _ = sectores_mun(mun) if mun != 'Todos' else ({'features': []}, None)
+    secs = sorted((f['properties']['sector'] for f in fc['features']), key=orden_sector)
+    nom = {f['properties']['sector']: f['properties'].get('nombre') or f"Sector {f['properties']['sector']}" for f in fc['features']}
+    s = col.selectbox('Sector ETV', ['Todos'] + secs, format_func=lambda x: 'Todos los sectores' if x == 'Todos' else nom[x],
+                      key=f'{clave}_{C.norm(mun)}', disabled=not secs,
+                      help=None if secs else 'Elija San José, El Retorno o Calamar para filtrar por sector.')
+    return fc, (None if s == 'Todos' else s), (nom.get(s) if s != 'Todos' else None)
+
+
+def capa_sectores(m, fc, sel=None):
+    """Sectores ETV con su número; el elegido con borde grueso."""
+    if not fc['features']:
+        return
+    folium.GeoJson(fc, name='Sectores ETV', style_function=lambda f: {
+        'color': M.AZUL, 'weight': 3.5 if f['properties']['sector'] == sel else 1.6,
+        'fillColor': '#004884', 'fillOpacity': 0 if sel is None or f['properties']['sector'] == sel else .06, 'dashArray': None if f['properties']['sector'] == sel else '5 4'},
+        tooltip=folium.GeoJsonTooltip(['nombre'], labels=False)).add_to(m)
+    for f in fc['features']:
+        an_ = M.anillos(f['geometry'])[0]
+        folium.Marker((sum(y for _, y in an_) / len(an_), sum(x for x, _ in an_) / len(an_)),
+                      icon=folium.DivIcon(html=f'<div style="font:700 13px Segoe UI,Arial;color:{M.AZUL};text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 3px #fff;'
+                                               f'white-space:nowrap;transform:translate(-50%,-50%)">S{f["properties"]["sector"]}</div>')).add_to(m)
+
+
 def seccion_ovitrampas():
     if not len(OVI):
         st.warning('Todavía no hay revisiones de ovitrampas cargadas.')
         return
     o = OVI.copy()
+    o['sector'] = sector_registros('ovi', Almacen.version()).reindex(o.index).fillna('')
     meses = sorted(o.loc[o.fecha != '', 'fecha'].str[:7].unique())
-    c = st.columns([2.5, 1.2])
+    c = st.columns([2.3, 1.2, 1.1])
     d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(meses[0], meses[-1]), key='o_per') if len(meses) > 1 else (meses[0], meses[0])
-    muns = sorted(m_ for m_ in o.mun.dropna().unique() if m_)
     mun = c[1].selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='o_mun')
-    coords = o.dropna(subset=['lat', 'lon']).groupby('id').last()[['lat', 'lon', 'barrio', 'tipo', 'mun']]
-    r = o[(o.fecha.str[:7] >= d1) & (o.fecha.str[:7] <= d2) & ((o.mun == mun) if mun != 'Todos' else True)]
+    fcs, sec, sec_nom = filtro_sector(c[2], mun, 'o_sec')
+    coords = o.dropna(subset=['lat', 'lon']).groupby('id').last()[['lat', 'lon', 'barrio', 'tipo', 'mun', 'sector']]
+    r = o[(o.fecha.str[:7] >= d1) & (o.fecha.str[:7] <= d2) & ((o.mun == mun) if mun != 'Todos' else True) & ((o.sector == sec_nom) if sec else True)]
     n, pos, hv = len(r), int(r.pos.sum()), float(r.huevos.sum())
     ipo = pos / n * 100 if n else 0
     k = st.columns(4)
@@ -991,11 +1032,15 @@ def seccion_ovitrampas():
     for i_, p in pt.iterrows():
         v = p.pos / p.n * 100
         folium.CircleMarker((p.lat, p.lon), radius=6, color='#102a43', weight=.8, fill=True, fill_color=C.col_ipo(v), fill_opacity=.95,
-                            popup=folium.Popup(f'<b>Ovitrampa {i_}</b><br>{p.barrio} · {p.mun}<br>{p.tipo}<br>Revisiones: {p.n} · positivas: {int(p.pos)}<br>'
+                            popup=folium.Popup(f'<b>Ovitrampa {i_}</b><br>{p.barrio} · {p.mun}' + (f' · <b>{p.sector}</b>' if p.sector else '') + f'<br>{p.tipo}<br>Revisiones: {p.n} · positivas: {int(p.pos)}<br>'
                                                f'<b>IPO {v:.1f} %</b> · huevos: {C.fmt(p.huevos)}', max_width=260)).add_to(g)
     g.add_to(m)
-    M.leyenda(m, 'IPO de la trampa', puntos=[(c_, t) for t, _, c_ in C.CLASES_IPO], lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')])
-    if len(pt) and mun == 'Todos':
+    capa_sectores(m, fcs, sec)
+    M.leyenda(m, 'IPO de la trampa', puntos=[(c_, t) for t, _, c_ in C.CLASES_IPO],
+              lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')] + ([(M.AZUL, 'Sector ETV (línea punteada; grueso = elegido)')] if fcs['features'] else []))
+    if sec:
+        m.fit_bounds(M.limites({'features': [f for f in fcs['features'] if f['properties']['sector'] == sec]}))
+    elif len(pt) and mun == 'Todos':
         gm = pt.groupby('mun').size()
         sub = pt[pt.mun == gm.idxmax()] if len(gm) else pt
         encuadrar_casco(m, 'Todos', list(zip(sub.lat, sub.lon)))
@@ -1011,10 +1056,28 @@ def seccion_ovitrampas():
         clave_b = r.barrio.where(r.barrio != '', 'Sin barrio') + ' · ' + r.mun.replace('', 's/m')
         b = r.groupby(clave_b).agg(Trampas=('id', 'nunique'), Revisiones=('pos', 'size'), Positivas=('pos', 'sum'), Huevos=('huevos', 'sum'))
         b['IPO %'] = (b.Positivas / b.Revisiones * 100).round(1)
-        b = b.sort_values('IPO %', ascending=False).reset_index().rename(columns={'index': 'Barrio · municipio', 'barrio': 'Barrio · municipio'})
+        b = b.sort_values('IPO %', ascending=False).reset_index()
         b.columns = ['Barrio · municipio'] + list(b.columns[1:])
-        st.dataframe(b, hide_index=True, width='stretch', height=520,
-                     column_config={'IPO %': st.column_config.ProgressColumn('IPO %', format='%.1f', min_value=0, max_value=100)})
+        rs = r[r.sector != '']
+        bs = rs.groupby([rs.mun, rs.sector]).agg(Trampas=('id', 'nunique'), Revisiones=('pos', 'size'), Positivas=('pos', 'sum'), Huevos=('huevos', 'sum')).reset_index()
+        bs['IPO %'] = (bs.Positivas / bs.Revisiones * 100).round(1)
+        bs = bs.sort_values(['mun', 'sector'], key=lambda x: x.map(lambda v: orden_sector(str(v).replace('Sector ', '')))).rename(columns={'mun': 'Municipio', 'sector': 'Sector'})
+        cfg = {'IPO %': st.column_config.ProgressColumn('IPO %', format='%.1f', min_value=0, max_value=100)}
+        t1, t2, t3 = st.tabs(['Por sector', 'Por barrio', 'Por trampa'])
+        with t1:
+            if len(bs):
+                st.dataframe(bs, hide_index=True, width='stretch', height=470, column_config=cfg)
+                st.download_button('⬇ IPO por sector (CSV)', bs.to_csv(index=False, sep=';').encode('utf-8-sig'), 'ipo_sectores.csv', key='dl_o_sec')
+            else:
+                st.caption('Sin revisiones ubicadas en sectores ETV en este filtro.')
+        with t2:
+            st.dataframe(b, hide_index=True, width='stretch', height=470, column_config=cfg)
+        with t3:
+            tt = pt.assign(ipo=(pt.pos / pt.n * 100).round(1)).reset_index().rename(columns={
+                'id': 'Trampa', 'barrio': 'Barrio', 'sector': 'Sector', 'tipo': 'Predio', 'n': 'Revisiones', 'pos': 'Positivas', 'huevos': 'Huevos', 'ipo': 'IPO %'})
+            tt = tt[['Trampa', 'Sector', 'Barrio', 'Predio', 'Revisiones', 'Positivas', 'IPO %', 'Huevos']].sort_values('IPO %', ascending=False)
+            st.dataframe(tt, hide_index=True, width='stretch', height=470, column_config=cfg)
+            st.download_button('⬇ Ovitrampas (CSV)', tt.to_csv(index=False, sep=';').encode('utf-8-sig'), 'ovitrampas_trampas.csv', key='dl_o_tr')
     mm = r[r.fecha != ''].groupby(r.fecha.str[:7]).agg(n=('pos', 'size'), pos=('pos', 'sum'), h=('huevos', 'sum'))
     fig = go.Figure([go.Bar(x=mm.index, y=mm.h, name='Huevos', marker_color=C.mezclar('#ffffff', '#d26a1c', .55), yaxis='y2'),
                      go.Scatter(x=mm.index, y=(mm.pos / mm.n * 100).round(1), name='IPO %', mode='lines+markers', line=dict(color='#b23a48', width=2.4))])
@@ -1035,11 +1098,13 @@ def seccion_ago():
         st.info('Todavía no hay registros de trampas AGO. Se cargan en **Cargar datos → Trampas AGO**.')
         return
     a = AGO[AGO.fecha != ''].copy()
+    a['sector'] = sector_registros('ago', Almacen.version()).reindex(a.index).fillna('')
     meses = sorted(a.fecha.str[:7].unique())
-    c = st.columns([2.5, 1.2])
+    c = st.columns([2.3, 1.2, 1.1])
     d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(meses[0], meses[-1]), key='g_per') if len(meses) > 1 else (meses[0], meses[0])
     mun = c[1].selectbox('Municipio', ['Todos'] + [m_['nombre'] for m_ in C.MUNS], key='g_mun')
-    r = a[(a.fecha.str[:7] >= d1) & (a.fecha.str[:7] <= d2) & ((a.mun == mun) if mun != 'Todos' else True)].copy()
+    fcs, sec, sec_nom = filtro_sector(c[2], mun, 'g_sec')
+    r = a[(a.fecha.str[:7] >= d1) & (a.fecha.str[:7] <= d2) & ((a.mun == mun) if mun != 'Todos' else True) & ((a.sector == sec_nom) if sec else True)].copy()
     r['aedes'] = r.aedes1.fillna(0) + r.aedes2.fillna(0)
     r['trampa'] = r.mun + '|' + r.codigo.astype(str)
     ins = r[r.insp == 1]
@@ -1056,7 +1121,8 @@ def seccion_ago():
     M.capas_ref(m, GEO, REF, encendidas=('muni', 'bar'), excluir=('ver',))
     g = folium.FeatureGroup(name='Trampas AGO')
     ult = r.sort_values('fecha').dropna(subset=['lat', 'lon']).groupby('trampa').agg(
-        lat=('lat', 'last'), lon=('lon', 'last'), barrio=('barrio', 'last'), mun=('mun', 'last'), uso=('uso', 'last'), lugar=('lugar_inst', 'last'))
+        lat=('lat', 'last'), lon=('lon', 'last'), barrio=('barrio', 'last'), mun=('mun', 'last'), uso=('uso', 'last'), lugar=('lugar_inst', 'last'),
+        sector=('sector', 'last'))
     est = ins.groupby('trampa').agg(n=('pos', 'size'), pos=('pos', 'sum'), aedes=('aedes', 'sum'), otros=('otros', 'sum'))
     ult = ult.join(est, how='left')
     for t_, p in ult.iterrows():
@@ -1068,11 +1134,14 @@ def seccion_ago():
             col, txt = '#2f7d4f', f'Negativa ({int(p.n)} inspecciones)'
         folium.CircleMarker((p.lat, p.lon), radius=6 + min(10, math.sqrt(p.aedes or 0) * 2) if pd.notna(p.aedes) else 5, color='#102a43', weight=.8,
                             fill=True, fill_color=col, fill_opacity=.9,
-                            tooltip=f'<b>AGO {t_.split("|")[1]}</b> · {p.barrio} ({p.mun})<br>{p.uso} · {p.lugar}<br>{txt}').add_to(g)
+                            tooltip=f'<b>AGO {t_.split("|")[1]}</b> · {p.barrio} ({p.mun})' + (f' · <b>{p.sector}</b>' if p.sector else '') + f'<br>{p.uso} · {p.lugar}<br>{txt}').add_to(g)
     g.add_to(m)
+    capa_sectores(m, fcs, sec)
     M.leyenda(m, 'Trampas AGO', puntos=[('#b23a48', 'Positiva (tamaño según Aedes)'), ('#2f7d4f', 'Negativa'), ('#8a9bb0', 'Sin inspección en el periodo')],
-              lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')])
-    if len(ult) and mun == 'Todos':
+              lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')] + ([(M.AZUL, 'Sector ETV (línea punteada; grueso = elegido)')] if fcs['features'] else []))
+    if sec:
+        m.fit_bounds(M.limites({'features': [f for f in fcs['features'] if f['properties']['sector'] == sec]}))
+    elif len(ult) and mun == 'Todos':
         gm = ult.groupby('mun').size()
         sub = ult[ult.mun == gm.idxmax()]
         encuadrar_casco(m, 'Todos', list(zip(sub.lat, sub.lon)), 0.002)
@@ -1091,8 +1160,22 @@ def seccion_ago():
         b['Aedes por inspección'] = (b.Aedes / b.Inspecciones).round(2)
         b = b.sort_values('% positivas', ascending=False).reset_index()
         b.columns = ['Barrio · municipio'] + list(b.columns[1:])
-        st.dataframe(b, hide_index=True, width='stretch', height=520,
-                     column_config={'% positivas': st.column_config.ProgressColumn('% positivas', format='%.1f', min_value=0, max_value=100)})
+        cfg = {'% positivas': st.column_config.ProgressColumn('% positivas', format='%.1f', min_value=0, max_value=100)}
+        ins_s = ins[ins.sector != '']
+        bs = ins_s.groupby([ins_s.mun, ins_s.sector]).agg(Trampas=('trampa', 'nunique'), Inspecciones=('pos', 'size'), Positivas=('pos', 'sum'),
+                                                          Aedes=('aedes', 'sum')).reset_index()
+        bs['% positivas'] = (bs.Positivas / bs.Inspecciones * 100).round(1)
+        bs['Aedes por inspección'] = (bs.Aedes / bs.Inspecciones).round(2)
+        bs = bs.sort_values(['mun', 'sector'], key=lambda x: x.map(lambda v: orden_sector(str(v).replace('Sector ', '')))).rename(columns={'mun': 'Municipio', 'sector': 'Sector'})
+        t1, t2 = st.tabs(['Por sector', 'Por barrio'])
+        with t1:
+            if len(bs):
+                st.dataframe(bs, hide_index=True, width='stretch', height=480, column_config=cfg)
+                st.download_button('⬇ AGO por sector (CSV)', bs.to_csv(index=False, sep=';').encode('utf-8-sig'), 'ago_sectores.csv', key='dl_g_sec')
+            else:
+                st.caption('Sin inspecciones ubicadas en sectores ETV en este filtro.')
+        with t2:
+            st.dataframe(b, hide_index=True, width='stretch', height=480, column_config=cfg)
     c1, c2 = st.columns([1.6, 1])
     with c1:
         mm = ins.groupby(ins.fecha.str[:7]).agg(n=('pos', 'size'), pos=('pos', 'sum'), aedes=('aedes', 'sum'))
