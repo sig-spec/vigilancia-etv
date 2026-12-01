@@ -65,7 +65,11 @@ def kpi(col, valor, etiqueta, color=M.AZUL, detalle=''):
 def ver_mapa(m, alto=560, clave=None):
     folium.LayerControl(collapsed=True).add_to(m)
     m.get_root().height = f'{alto}px'
-    components.html(m.get_root().render(), height=alto + 4)
+    html = m.get_root().render()
+    if hasattr(st, 'iframe'):  # Streamlit reciente
+        st.iframe(html, height=alto + 4)
+    else:
+        components.html(html, height=alto + 4)
 
 
 def grafico(fig, nombre):
@@ -1210,6 +1214,183 @@ def pagina_encuesta():
         st.download_button('⬇ Índices por barrio/vereda (CSV)', tdf.to_csv(index=False, sep=';').encode('utf-8-sig'), 'indices_larvarios.csv')
 
 
+# =============================================================== SECTORES ETV POR MUNICIPIO
+def _area_ha(geom):
+    """Área aproximada en hectáreas (proyección local)."""
+    tot = 0.0
+    for an in M.anillos(geom):
+        if len(an) < 3:
+            continue
+        P = C.proyector(an[0][1])
+        xy = [P(y, x) for x, y in an]
+        tot += abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(xy, xy[1:] + xy[:1]))) / 2
+    return tot / 1e4
+
+
+@st.cache_data(show_spinner=False)
+def sectores_mun(mun):
+    fc = {'type': 'FeatureCollection', 'features': [f for f in REF.get('sectores', {}).get('features', []) if f['properties']['mun'] == mun]}
+    idx = C.Lugares._indice_pol(C.Lugares, fc, 'sector') if fc['features'] else []
+    return fc, idx
+
+
+def sector_de(idx, lat, lon):
+    if lat is None or lon is None or pd.isna(lat) or pd.isna(lon):
+        return None
+    for x0, y0, x1, y1, an, s in idx:
+        if x0 <= lon <= x1 and y0 <= lat <= y1 and any(C.Lugares._dentro(lon, lat, r) for r in an):
+            return s
+    return None
+
+
+@st.cache_data(show_spinner='Asignando registros a los sectores…')
+def asignar_sectores(mun, version):
+    """Sector de cada registro con coordenadas (casos, ovitrampas, encuesta, AGO) y población por sector."""
+    _, idx = sectores_mun(mun)
+    out = {}
+    for nombre, df in (('casos', CASOS), ('ovi', OVI), ('larv', LARV), ('ago', AGO)):
+        if not len(df):
+            out[nombre] = pd.Series(dtype=object)
+            continue
+        sub = df.dropna(subset=['lat', 'lon'])
+        la0, lo0 = LUG.unidades.get('C:' + C.norm(mun), {}).get('ll', (0, 0))
+        cerca = (sub.lat - la0).abs() < .08
+        cerca &= (sub.lon - lo0).abs() < .08
+        sub = sub[cerca]
+        out[nombre] = pd.Series([sector_de(idx, a_, b_) for a_, b_ in zip(sub.lat, sub.lon)], index=sub.index)
+    pob = {}
+    for la, lo, pp in GEO['manzanas']:
+        s = sector_de(idx, la, lo)
+        if s:
+            pob[s] = pob.get(s, 0) + pp
+    out['pob'] = pob
+    return out
+
+
+def orden_sector(s):
+    return (0, int(s)) if str(s).isdigit() else (1, str(s))
+
+
+def pagina_sectores():
+    st.markdown('### Sectores ETV por municipio')
+    c = st.columns([1.3, 1.1, 1, 1.6])
+    mun = c[0].selectbox('Municipio', [m_['nombre'] for m_ in C.MUNS], key='s_mun')
+    fc, idx = sectores_mun(mun)
+    if not fc['features']:
+        st.info(f'{mun} no tiene sectorización ETV en la geodatabase. Si la tienen, envíen la capa de sectores (y de manzanas por sector) para agregarla.')
+        m = M.mapa_base()
+        M.capas_ref(m, GEO, REF, encendidas=('muni', 'cab', 'bar'), excluir=('ver',))
+        manzanas_mun(m, mun)
+        encuadrar_casco(m, mun)
+        ver_mapa(m, 520, 'm_sec0')
+        return
+    evp = [e for e in C.EV if (CASOS.ev == e).any()]
+    ev = c[1].selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=lambda e: C.EV[e]['nombre'], key='s_ev')
+    an = anios_ev(ev)
+    anio = c[2].selectbox('Año', ['Todos'] + [str(x) for x in reversed(an)], index=1 if an else 0, key='s_an')
+    anio = None if anio == 'Todos' else int(anio)
+    INDS = {'casos': 'Casos del evento', 'tasa': 'Casos por 1.000 hab.', 'viv': 'Viviendas', 'pob': 'Población 2026',
+            'ipo': 'IPO ovitrampas (%)', 'ib': 'Índice de Breteau', 'ago': 'Trampas AGO positivas (%)'}
+    ind = c[3].selectbox('Colorear sectores por', list(INDS), format_func=INDS.get, key='s_ind')
+    asig = asignar_sectores(mun, Almacen.version())
+
+    # manzanas por sector: viviendas, manzanas y barrios
+    mzs = pd.DataFrame([f['properties'] for f in REF.get('manzanas_sector', {}).get('features', []) if f['properties']['mun'] == mun])
+    filas = []
+    for f in fc['features']:
+        p = f['properties']
+        s = p['sector']
+        mz = mzs[mzs.sector == s] if len(mzs) else mzs
+        viv_mz = pd.to_numeric(mz.viviendas, errors='coerce') if len(mz) else pd.Series(dtype=float)
+        viv_sec = pd.to_numeric(p.get('viviendas'), errors='coerce')
+        # si el conteo por manzana no es creíble (más de 1.000 viviendas en una manzana), se usa el total del sector
+        viv = viv_sec if (len(viv_mz) == 0 or viv_mz.max() > 1000) and pd.notna(viv_sec) else viv_mz.sum()
+        barrios = ', '.join(sorted({b for b in mz.barrio if b})) if len(mz) else p.get('barrios', '')
+        cs = CASOS.loc[asig['casos'][asig['casos'] == s].index]
+        cs = cs[(cs.ev == ev) & ((cs.anio == anio) if anio else True)]
+        ov = OVI.loc[asig['ovi'][asig['ovi'] == s].index] if len(asig['ovi']) else OVI.iloc[:0]
+        lv = LARV.loc[asig['larv'][asig['larv'] == s].index] if len(asig['larv']) else LARV.iloc[:0]
+        ag = AGO.loc[asig['ago'][asig['ago'] == s].index] if len(asig['ago']) else AGO.iloc[:0]
+        ag = ag[ag.insp == 1] if len(ag) else ag
+        pob = asig['pob'].get(s, 0)
+        n_an = 1 if anio else max(1, len(an))
+        ix = C.indices_larv(lv) if len(lv) else {'n': 0, 'ib': None}
+        filas.append({'Sector': p.get('nombre') or f'Sector {s}', '_s': s, 'Viviendas': int(viv) if pd.notna(viv) else None,
+                      'Manzanas': int(len(mz)) if len(mz) else pd.to_numeric(p.get('manzanas'), errors='coerce'),
+                      'Área (ha)': round(_area_ha(f['geometry']), 1), 'Población 2026': round(pob),
+                      'Casos': len(cs), 'Casos x 1.000 hab.': round(len(cs) / pob * 1000 / n_an, 2) if pob else None,
+                      'Revisiones ovitrampa': len(ov), 'IPO %': round(ov.pos.mean() * 100, 1) if len(ov) else None,
+                      'Visitas encuesta': ix['n'], 'Breteau': round(ix['ib'], 1) if ix['ib'] is not None and ix['n'] >= 10 else None,
+                      'Inspecciones AGO': len(ag), 'AGO positivas %': round((ag.pos == 1).mean() * 100, 1) if len(ag) else None,
+                      'Nivel (PNEET)': (p.get('riesgo') or '').capitalize(), 'Barrios': barrios})
+    T = pd.DataFrame(filas).sort_values('_s', key=lambda s: s.map(orden_sector))
+    for c_ in ('Viviendas', 'Manzanas', 'Casos x 1.000 hab.', 'IPO %', 'Breteau', 'AGO positivas %'):
+        T[c_] = pd.to_numeric(T[c_], errors='coerce')
+    fmt_v = lambda v: 's/d' if v is None or pd.isna(v) else C.fmt(v, 0 if float(v).is_integer() else 1)
+    col_ind = {'casos': 'Casos', 'tasa': 'Casos x 1.000 hab.', 'viv': 'Viviendas', 'pob': 'Población 2026', 'ipo': 'IPO %', 'ib': 'Breteau', 'ago': 'AGO positivas %'}[ind]
+    valores = dict(zip(T._s, T[col_ind]))
+    vv = sorted(v for v in valores.values() if v is not None and pd.notna(v) and v > 0)
+    base = {'ipo': '#7d3c98', 'ib': '#b23a48', 'ago': '#b23a48', 'viv': M.AZUL2, 'pob': M.AZUL2}.get(ind, C.EV[ev]['color'])
+    cortes = [vv[min(len(vv) - 1, int(q * len(vv)))] for q in (.25, .5, .75)] + [vv[-1]] if vv else []
+
+    def color(v):
+        if v is None or pd.isna(v):
+            return '#e6ebf1'
+        if v == 0 or not cortes:
+            return '#f4f7fb'
+        return C.mezclar('#ffffff', base, [.3, .55, .8, 1][next((i for i, q in enumerate(cortes) if v <= q), 3)])
+
+    k = st.columns(5)
+    kpi(k[0], C.fmt(len(T)), 'Sectores ETV')
+    kpi(k[1], C.fmt(T.Viviendas.sum()), f'Viviendas en {C.fmt(T.Manzanas.sum())} manzanas')
+    kpi(k[2], C.fmt(T['Población 2026'].sum()), 'Población 2026 (manzanas DANE)')
+    kpi(k[3], C.fmt(T.Casos.sum()), f'Casos de {C.EV[ev]["nombre"].lower()} {anio or "(todos los años)"} con ubicación en sectores', C.EV[ev]['color'])
+    top = T.sort_values(col_ind, ascending=False).iloc[0] if T[col_ind].notna().any() else None
+    kpi(k[4], top['Sector'] if top is not None else '–', f'Sector con mayor valor de {INDS[ind].lower()}', '#b23a48')
+
+    m = M.mapa_base(zoom=15)
+    M.coropleta(m, fc, lambda p: valores.get(p['sector']), color,
+                lambda p, v: (f"<b>{p.get('nombre')}</b><br>{INDS[ind]}: <b>{C.fmt(v, 1) if v is not None and pd.notna(v) else 's/d'}</b><br>"
+                              + '<br>'.join(f'{k_}: {C.fmt(r_[k_], 1) if isinstance(r_[k_], float) else r_[k_]}' for r_ in [T[T._s == p['sector']].iloc[0]]
+                                            for k_ in ('Viviendas', 'Población 2026', 'Casos', 'IPO %', 'Breteau', 'AGO positivas %')
+                                            if r_[k_] is not None and not (isinstance(r_[k_], float) and pd.isna(r_[k_])))),
+                'Sectores ETV', opac=.65)
+    mz_fc = {'type': 'FeatureCollection', 'features': [f for f in REF.get('manzanas_sector', {}).get('features', []) if f['properties']['mun'] == mun]}
+    if mz_fc['features']:
+        folium.GeoJson(mz_fc, name='Manzanas por sector', style_function=lambda f: {'color': '#455a64', 'weight': .6, 'fill': False},
+                       tooltip=folium.GeoJsonTooltip(['sector', 'barrio', 'manzana', 'viviendas'], aliases=['Sector', 'Barrio', 'Manzana', 'Viviendas'])).add_to(m)
+    M.capas_ref(m, GEO, REF, encendidas=('muni', 'bar'), excluir=('ver', 'sec', 'mzs', 'cab'))
+    for f in fc['features']:
+        an_ = M.anillos(f['geometry'])[0]
+        la = sum(y for _, y in an_) / len(an_)
+        lo = sum(x for x, _ in an_) / len(an_)
+        folium.Marker((la, lo), icon=folium.DivIcon(html=f'<div style="font:700 12px Segoe UI,Arial;color:{M.AZUL};text-shadow:0 0 3px #fff,0 0 3px #fff;'
+                                                         f'white-space:nowrap;transform:translate(-50%,-50%)">{f["properties"]["sector"]}</div>')).add_to(m)
+    pol = []
+    prev = 0
+    for i, q in enumerate(cortes):
+        pol.append((C.mezclar('#ffffff', base, [.3, .55, .8, 1][i]), f'{C.fmt(prev, 1)}–{C.fmt(q, 1)}'))
+        prev = q
+    M.leyenda(m, INDS[ind], lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio'), ('#455a64', 'Manzana')],
+              poligonos=pol + [('#f4f7fb', '0'), ('#e6ebf1', 'Sin dato')])
+    m.fit_bounds(M.limites(fc))
+    c1, c2 = st.columns([1.6, 1])
+    with c1:
+        ver_mapa(m, 600, 'm_sec')
+    with c2:
+        fig = go.Figure(go.Bar(y=T.Sector[::-1], x=T[col_ind][::-1], orientation='h', text=[fmt_v(v) for v in T[col_ind][::-1]],
+                               textposition='outside', marker_color=[color(v) if pd.notna(v) and v else '#c9d3de' for v in T[col_ind][::-1]]))
+        grafico(M.estilo_fig(fig, f'{INDS[ind]} por sector', 600, leyenda_abajo=False), f'sectores_{C.norm(mun)}_{ind}')
+    st.markdown('#### Tabla por sector')
+    Tm = T.drop(columns='_s')
+    st.dataframe(Tm, hide_index=True, width='stretch',
+                 column_config={'Barrios': st.column_config.TextColumn('Barrios', width='large')})
+    st.download_button('⬇ Tabla por sector (CSV)', Tm.to_csv(index=False, sep=';').encode('utf-8-sig'), f'sectores_{C.norm(mun)}.csv')
+    st.markdown('<p class="nota">Casos, ovitrampas, encuesta larvaria y trampas AGO se asignan al sector por sus coordenadas; '
+                'los registros sin coordenadas no entran en esta tabla. El índice de Breteau se calcula solo con 10 o más visitas en el sector. La población 2026 sale de las manzanas DANE cuyo centro cae en el sector. '
+                'Nivel (PNEET): clasificación de riesgo de la sectorización de San José.</p>', unsafe_allow_html=True)
+
+
 # =============================================================== 5. VISOR DE CAPAS
 CAPAS_VISOR = {
     'muni': 'Límites municipales', 'cab': 'Cabeceras municipales', 'ver': 'Veredas (límite)', 'vert': 'Veredas: población y territorio', 'resg': 'Resguardos indígenas', 'rios': 'Ríos (drenaje doble)',
@@ -1618,6 +1799,7 @@ import os
 _ini = os.environ.get('ETV_PAGINA', 'casos')  # solo para pruebas
 _pag = [(pagina_tablero, 'Casos', '📍', 'casos'), (pagina_analisis, 'Análisis espacial', '🗺️', 'analisis'),
         (pagina_aedes, 'Aedes · ovitrampas y AGO', '🦟', 'ovitrampas'), (pagina_encuesta, 'Encuesta larvaria', '🪣', 'encuesta'),
+        (pagina_sectores, 'Sectores ETV', '🧩', 'sectores'),
         (pagina_capas, 'Capas', '🗂️', 'capas'),
         (pagina_cargar, 'Cargar datos', '⬆️', 'cargar')]
 pg = st.navigation([st.Page(f, title=t, icon=i, url_path=u, default=(u == _ini)) for f, t, i, u in _pag], position='top')
