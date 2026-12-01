@@ -132,8 +132,36 @@ def predios_por_vereda():
 
 _capas, _centroides = capas_gdb()
 REF = {**REF, **_capas}
-if _centroides:
-    GEO = {**GEO, 'manzanas': _centroides}
+def _ampliar_barrios(geo, capas, centroides):
+    """Agrega a GEO['barrios'] los barrios de El Retorno y Calamar (id 'B:MUNICIPIO|NOMBRE'), con población 2026 por manzanas DANE."""
+    feats = [dict(f, properties={**f['properties'], 'mun': f['properties'].get('mun') or 'San José del Guaviare'}) for f in geo['barrios']['features']]
+    nuevos = [f for f in capas.get('barrios', {}).get('features', []) if f['properties']['mun'] != 'San José del Guaviare']
+    if not nuevos:
+        return geo
+    tmp = C.Lugares({**geo, 'barrios': {'type': 'FeatureCollection', 'features': [
+        {'type': 'Feature', 'geometry': f['geometry'], 'properties': {'id': i, 'nombre': '', 'mun': 'x'}} for i, f in enumerate(nuevos)]}})
+    pob = {}
+    for la, lo, pp in (centroides or []):
+        i = tmp.barrio_en(la, lo)
+        if i is not None:
+            pob[i] = pob.get(i, 0) + pp
+    for i, f in enumerate(nuevos):
+        p = f['properties']
+        feats.append({'type': 'Feature', 'geometry': f['geometry'],
+                      'properties': {'id': f"B:{C.norm(p['mun'])}|{C.norm(p['barrio'])}", 'nombre': p['barrio'], 'mun': p['mun'], 'pob': round(pob.get(i, 0))}})
+    return {**geo, 'barrios': {'type': 'FeatureCollection', 'features': feats}}
+
+
+@st.cache_data(show_spinner=False)
+def geo_completo():
+    g, _ = geo_ref()
+    capas, cen = capas_gdb()
+    if cen:
+        g = {**g, 'manzanas': cen}
+    return _ampliar_barrios(g, capas, cen)
+
+
+GEO = geo_completo()
 POB_VER = {}
 for _f in REF.get('veredas', {}).get('features', []):
     _p = _f['properties']
@@ -154,6 +182,10 @@ def datos(version: str, alias_json: str):
     casos = Almacen.leer('casos')
     if len(casos):
         casos['u'] = casos['u'].map(lug.resolver)
+        cab = (casos.u.str.startswith('C:') | casos.u.str.contains(r'^V:[^|]*\|ZU ', regex=True)) & casos.lat.notna() & casos.lon.notna()
+        if cab.any():  # casos de cabecera o zona urbana con coordenadas: se asignan al barrio que las contiene
+            nu = [lug.barrio_en(la, lo) for la, lo in zip(casos.loc[cab, 'lat'], casos.loc[cab, 'lon'])]
+            casos.loc[cab, 'u'] = [n or u for n, u in zip(nu, casos.loc[cab, 'u'])]
         um = {u: lug.mun_de_unidad(u) for u in casos['u'].unique()}
         casos['mun'] = casos['u'].map(um)
         for c in ('anio', 'sem'):
@@ -274,7 +306,7 @@ def pagina_tablero():
         return f"<b>{p['nombre']}</b><br>{u.get('tipo', '')} · {u.get('mun', '')}<br>Casos: <b>{v or 0}</b>{extra}"
     filtro_mun = (lambda p: (LUG.unidades.get(p['id'], {}).get('mun') == mun)) if mun else (lambda p: True)
     M.coropleta(m, GEO['veredas'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Veredas')
-    M.coropleta(m, GEO['barrios'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Barrios San José')
+    M.coropleta(m, GEO['barrios'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Barrios (San José, El Retorno, Calamar)')
     M.capas_ref(m, GEO, REF, encendidas=('muni',), excluir=('ver', 'bar', 'cab'))
     gcab = folium.FeatureGroup(name='Cabeceras (casos sin barrio)')
     for uid, u in LUG.unidades.items():
@@ -451,7 +483,7 @@ def foco(pts):
 
 def pagina_analisis():
     tipos = {'buffer': '◎ Radio de acción', 'cluster': '⬡ Conglomerados', 'calor': '🔥 Mapa de calor',
-             'tasav': '▦ Incidencia por vereda', 'tasa': '▦ Incidencia por barrio', 'persist': '▤ Persistencia', 'riesgo': '⚑ Estratificación de riesgo'}
+             'tasav': '▦ Incidencia por vereda', 'tasa': '▦ Incidencia por barrio (cascos urbanos)', 'persist': '▤ Persistencia', 'riesgo': '⚑ Estratificación de riesgo'}
     tipo = st.segmented_control('Análisis', list(tipos), format_func=tipos.get, default='buffer', key='a_tipo') or 'buffer'
     evs = [e for e in C.EV if (CASOS.ev == e).any()] + [e for e in FUENTES_EXTRA if (len(LARV) if e == 'vpos' else len(FEB))]
     nombre_ev = lambda e: (C.EV.get(e) or FUENTES_EXTRA[e])['nombre']
@@ -493,11 +525,14 @@ def pagina_analisis():
                                  help='Con muy pocos habitantes registrados, unos pocos casos dan tasas desproporcionadas.')
         an_tasa_vereda(ev, None if anio == 'Promedio anual' else int(anio), s1, s2, pmin)
     elif tipo == 'tasa':
-        c = st.columns([1, 1.6, 3])
-        an = anios_ev('dengue')
-        anio = c[0].selectbox('Año', ['Promedio anual'] + [str(a) for a in reversed(an)], index=1 if an else 0, key='a_tan')
-        s1, s2 = c[1].slider('Semanas', 1, 53, (1, 53), key='a_tse')
-        an_tasa(None if anio == 'Promedio anual' else int(anio), s1, s2)
+        c = st.columns([1.3, 1.2, 1, 1.6])
+        mun = c[0].selectbox('Municipio', ['San José del Guaviare', 'El Retorno', 'Calamar'], key='a_tmu')
+        evp = [e for e in C.EV if (CASOS.ev == e).any()]
+        ev = c[1].selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=nombre_ev, key='a_tev')
+        an = anios_ev(ev)
+        anio = c[2].selectbox('Año', ['Promedio anual'] + [str(a) for a in reversed(an)], index=1 if an else 0, key='a_tan')
+        s1, s2 = c[3].slider('Semanas', 1, 53, (1, 53), key='a_tse')
+        an_tasa(None if anio == 'Promedio anual' else int(anio), s1, s2, mun, ev)
     elif tipo == 'persist':
         evp = [e for e in C.EV if (CASOS.ev == e).any()]
         ev = st.selectbox('Evento', evp, index=evp.index('dengue') if 'dengue' in evp else 0, format_func=nombre_ev, key='a_pev')
@@ -686,15 +721,20 @@ def an_calor(pts, rad, nombre, sub):
         st.caption(f'{C.fmt(len(pts))} casos en el mapa. El suavizado está en píxeles: al acercar el mapa la mancha se hace más precisa.')
 
 
-def an_tasa(anio, s1, s2):
-    d = CASOS[(CASOS.ev == 'dengue') & CASOS.u.str.startswith('B:') & CASOS['sem'].between(s1, s2) & ((CASOS.anio == anio) if anio else True)]
+def barrios_mun(mun):
+    return {'type': 'FeatureCollection', 'features': [f for f in GEO['barrios']['features'] if f['properties'].get('mun') == mun]}
+
+
+def an_tasa(anio, s1, s2, mun='San José del Guaviare', ev='dengue'):
+    FC = barrios_mun(mun)
+    d = CASOS[(CASOS.ev == ev) & CASOS.u.str.startswith('B:') & CASOS['sem'].between(s1, s2) & ((CASOS.anio == anio) if anio else True)]
     c = d.groupby('u').size().to_dict()
-    n_an = 1 if anio else max(1, len(anios_ev('dengue')))
+    n_an = 1 if anio else max(1, len(anios_ev(ev)))
     tasa = lambda p: None if not p.get('pob') else c.get(p['id'], 0) / p['pob'] * 1000 / n_an
-    vals = sorted(v for f in GEO['barrios']['features'] if (v := tasa(f['properties'])) and v > 0)
+    vals = sorted(v for f in FC['features'] if (v := tasa(f['properties'])) and v > 0)
     q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))] if vals else 0
     cts = [q(.25), q(.5), q(.75), vals[-1] if vals else 1]
-    cols = ['#f4f7fb'] + [C.mezclar('#ffffff', '#d26a1c', t) for t in (.3, .55, .8, 1)]
+    cols = ['#f4f7fb'] + [C.mezclar('#ffffff', C.EV[ev]['color'], t) for t in (.3, .55, .8, 1)]
 
     def color(v):
         if v is None:
@@ -706,27 +746,33 @@ def an_tasa(anio, s1, s2):
                 return cols[i + 1]
         return cols[-1]
 
-    st.markdown('### Incidencia de dengue por barrio, San José del Guaviare')
+    st.markdown(f'### Incidencia de {C.EV[ev]["nombre"].lower()} por barrio, {mun}')
     st.caption(f'{anio or "Promedio anual de todos los años"} · SE {s1}–{s2}')
     m = M.mapa_base(zoom=14)
-    M.coropleta(m, GEO['barrios'], lambda p: tasa(p), color,
+    M.coropleta(m, FC, lambda p: tasa(p), color,
                 lambda p, v: f"<b>{p['nombre']}</b><br>Casos: {c.get(p['id'], 0)}<br>Población 2026: {C.fmt(p.get('pob'))}<br><b>Tasa: {C.fmt(v or 0, 1)} por 1.000 hab.</b>",
                 'Incidencia por barrio')
     M.capas_ref(m, GEO, REF, encendidas=('muni',), excluir=('bar',))
     f1 = lambda v: C.fmt(v, 1)
     M.leyenda(m, 'Casos por 1.000 hab.', lineas=[(M.AZUL, 'Límite municipal')],
-              poligonos=[(cols[0], '0')] + [(cols[i + 1], f'{f1(cts[i - 1]) if i else "0"}–{f1(cts[i])}') for i in range(4)])
-    m.fit_bounds(M.limites(GEO['barrios']))
+              poligonos=[(cols[0], '0')] + ([(cols[i + 1], f'{f1(cts[i - 1]) if i else "0"}–{f1(cts[i])}') for i in range(4)] if vals else []))
+    if not vals:
+        st.info(f'Todavía no hay casos de {C.EV[ev]["nombre"].lower()} ubicados en barrios de {mun} para este filtro. '
+                'La base histórica PNEET registró los casos de este municipio por vereda; los próximos cargues de SIVIGILA '
+                'con barrio se asignan automáticamente a los barrios de la cabecera.')
+    m.fit_bounds(M.limites(FC))
     cmap, cres = st.columns([2, 1.2])
     with cmap:
         ver_mapa(m, 620, 'm_tasa')
     with cres:
         ls = pd.DataFrame([{'Barrio': f['properties']['nombre'], 'Casos': c.get(f['properties']['id'], 0), 'Población': f['properties'].get('pob'),
-                            'Tasa x 1.000': round(tasa(f['properties']), 2)} for f in GEO['barrios']['features'] if tasa(f['properties']) is not None])
-        ls = ls.sort_values('Tasa x 1.000', ascending=False)
+                            'Tasa x 1.000': round(tasa(f['properties']), 2)} for f in FC['features'] if tasa(f['properties']) is not None])
+        if len(ls):
+            ls = ls.sort_values('Tasa x 1.000', ascending=False)
         st.dataframe(ls, hide_index=True, width='stretch', height=470)
-        st.download_button('⬇ Tasa por barrio (CSV)', ls.to_csv(index=False, sep=';').encode('utf-8-sig'), 'incidencia_dengue_barrios.csv')
-        st.caption('Población 2026 estimada con las viviendas de las manzanas DANE. Solo casos ubicados en barrios de San José.')
+        st.download_button('⬇ Tasa por barrio (CSV)', ls.to_csv(index=False, sep=';').encode('utf-8-sig'), f'incidencia_{ev}_barrios_{C.norm(mun)}.csv')
+        st.caption('Población 2026 estimada con las viviendas de las manzanas DANE que caen en cada barrio. '
+                   'Los casos de la base histórica con coordenadas en el casco urbano se asignan al barrio que las contiene.')
 
 
 def an_tasa_vereda(ev, anio, s1, s2, pmin=50):
@@ -830,7 +876,7 @@ def an_riesgo():
     tt = lambda p, v: (f"<b>{p['nombre']}</b><br>Estrato: <b>{p.get('estrato') or 's/d'}</b> (puntaje {p.get('score', 's/d')} de 12)<br>"
                        f"Entomológico {p.get('s_ento', '–')} · Persistencia {p.get('s_pers', '–')} · Incidencia {p.get('s_ia', '–')} · Socioeconómico {p.get('s_socio', '–')}<br>"
                        f"IPO {p.get('ipo', '–')} % · Incidencia acumulada 2023–2025: {p.get('ia', '–')}")
-    M.coropleta(m, GEO['barrios'], lambda p: p.get('estrato'), lambda v: CL.get(v, '#e6ebf1'), tt, 'Estrato de riesgo', opac=.85)
+    M.coropleta(m, barrios_mun('San José del Guaviare'), lambda p: p.get('estrato'), lambda v: CL.get(v, '#e6ebf1'), tt, 'Estrato de riesgo', opac=.85)
     d = CASOS[(CASOS.ev == 'dengue') & (CASOS.anio == anio) & CASOS.u.str.startswith('B:')] if anio else CASOS.iloc[:0]
     g = folium.FeatureGroup(name=f'Casos de dengue {anio}')
     for r in d.dropna(subset=['lat', 'lon']).itertuples():
@@ -838,14 +884,14 @@ def an_riesgo():
     g.add_to(m)
     M.capas_ref(m, GEO, REF, encendidas=('muni',), excluir=('bar',))
     M.leyenda(m, 'Estrato de riesgo', puntos=[('#102a43', f'Caso de dengue {anio}')], lineas=[(M.AZUL, 'Límite municipal')], poligonos=list((c, k) for k, c in CL.items()))
-    m.fit_bounds(M.limites(GEO['barrios']))
+    m.fit_bounds(M.limites(barrios_mun('San José del Guaviare')))
     cmap, cres = st.columns([2, 1.2])
     with cmap:
         ver_mapa(m, 620, 'm_rie')
     with cres:
         cb = d.groupby('u').size().to_dict()
         filas = {}
-        for f in GEO['barrios']['features']:
+        for f in barrios_mun('San José del Guaviare')['features']:
             p = f['properties']
             e = p.get('estrato') or 'Sin dato'
             x = filas.setdefault(e, {'Estrato': e, 'Barrios': 0, 'Población': 0, f'Casos {anio}': 0})
@@ -1059,7 +1105,7 @@ def pagina_encuesta():
                       ('#7d3c98', 'Paciente con síntomas')],
               lineas=[(M.AZUL, 'Límite municipal')],
               poligonos=[(c_, 'Breteau ' + t) for t, c_ in C.CLASES_BRETEAU] + [('#eef2f7', 'Menos de 10 visitas')])
-    m.fit_bounds(M.limites(GEO['barrios']))
+    m.fit_bounds(M.limites(barrios_mun(mun if mun in ('El Retorno', 'Calamar') else 'San José del Guaviare')))
     c1, c2 = st.columns([1.7, 1])
     with c1:
         ver_mapa(m, 580, 'm_larv')

@@ -101,10 +101,15 @@ class Lugares:
             p = f['properties']
             self.unidades[p['id']] = {'nombre': p['nombre'], 'mun': p['mun'], 'tipo': p.get('tipo') or 'Vereda'}
             self.ix_ver.setdefault(norm(p['mun']), []).append((clave(p['nombre']), p['id']))
+        self.ix_bar_mun: dict[str, list] = {}  # barrios de las otras cabeceras (El Retorno, Calamar)
         for f in geo['barrios']['features']:
             p = f['properties']
-            self.unidades[p['id']] = {'nombre': p['nombre'], 'mun': 'San José del Guaviare', 'tipo': 'Barrio'}
-            self.ix_bar.append((clave(p['nombre']), p['id']))
+            mn = p.get('mun') or 'San José del Guaviare'
+            self.unidades[p['id']] = {'nombre': p['nombre'], 'mun': mn, 'tipo': 'Barrio'}
+            if mn == 'San José del Guaviare':
+                self.ix_bar.append((clave(p['nombre']), p['id']))
+            else:
+                self.ix_bar_mun.setdefault(norm(mn), []).append((clave(p['nombre']), p['id']))
         for f in geo['cabeceras']['features']:
             m = mun_de(f['properties']['mun'])
             if m:
@@ -132,15 +137,16 @@ class Lugares:
         t = clave(texto)
         urbano = bool(re.search(r'^1$|CABECERA|URBAN', norm(area)))
         if mun:
-            if mun['k'] == 'SAN JOSE DEL GUAVIARE' and (urbano or not area):
-                b = self._buscar(self.ix_bar, t)
+            lb = self.barrios_de(mun['k'])
+            if lb and (urbano or not area):
+                b = self._buscar(lb, t)
                 if b:
                     return b
             v = self._buscar(self.ix_ver.get(mun['k'], []), t)
             if v:
                 return v
-            if mun['k'] == 'SAN JOSE DEL GUAVIARE':
-                b = self._buscar(self.ix_bar, t)
+            if lb:
+                b = self._buscar(lb, t)
                 if b:
                     return b
         else:
@@ -161,6 +167,18 @@ class Lugares:
             return 'C:' + mk
         return x
 
+    def barrios_de(self, mun_k):
+        return self.ix_bar if mun_k == 'SAN JOSE DEL GUAVIARE' else self.ix_bar_mun.get(mun_k, [])
+
+    def barrio_en(self, lat, lon):
+        """Id del barrio (de cualquier cabecera) que contiene el punto, o None."""
+        if not hasattr(self, '_ix_bar_id'):
+            self._ix_bar_id = self._indice_pol(self.geo['barrios'], 'id')
+        for x0, y0, x1, y1, an, i in self._ix_bar_id:
+            if x0 <= lon <= x1 and y0 <= lat <= y1 and any(self._dentro(lon, lat, a) for a in an):
+                return i
+        return None
+
     def unidad_lugar(self, mun_txt, lugar, zona):
         """Para la encuesta larvaria: barrio o vereda de una visita (None si no se encuentra)."""
         k = (mun_txt, lugar, zona)
@@ -170,8 +188,9 @@ class Lugares:
         t = clave(lugar)
         r = None
         if t:
-            if not mun or mun['k'] == 'SAN JOSE DEL GUAVIARE':
-                b = self._buscar(self.ix_bar, t)
+            lb = self.barrios_de(mun['k']) if mun else self.ix_bar
+            if lb:
+                b = self._buscar(lb, t)
                 if b and zona != 'R':
                     r = b
             if r is None and mun:
@@ -243,17 +262,19 @@ class Lugares:
         return n
 
     def nombre_barrio(self, texto, mun_nombre=''):
-        """Corrige el nombre de un barrio escrito a mano contra la capa de barrios de San José (tildes, letras dañadas)."""
+        """Corrige el nombre de un barrio escrito a mano contra la capa de barrios del municipio (tildes, letras dañadas)."""
         t = _s(texto)
-        if not t or (mun_nombre and mun_nombre != 'San José del Guaviare'):
-            return t.replace('\ufffd', 'í')  # letra dañada por la exportación; lo más común en nombres es la í
+        if not t:
+            return t
+        mk = norm(mun_nombre) if mun_nombre else 'SAN JOSE DEL GUAVIARE'
+        lista = self.barrios_de(mk)
         if '\ufffd' in t:
             rx = re.compile('^' + re.escape(t).replace('\ufffd', '.') + '$', re.I)
-            for p in (f['properties'] for f in self.geo['barrios']['features']):
-                if rx.match(p['nombre']):
-                    return p['nombre']
-            return t.replace('\ufffd', 'í')
-        b = self._buscar(self.ix_bar, clave(t))
+            for _, i in lista:
+                if rx.match(self.unidades[i]['nombre']):
+                    return self.unidades[i]['nombre']
+            return t.replace('\ufffd', 'í')  # letra dañada por la exportación; lo más común en nombres es la í
+        b = self._buscar(lista, clave(t))
         return self.unidades[b]['nombre'] if b else t
 
     def resolver(self, u):
