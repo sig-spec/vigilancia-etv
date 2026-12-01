@@ -185,6 +185,77 @@ class Lugares:
         self._cache[k] = r
         return r
 
+    # -- ubicación por coordenadas (punto en polígono)
+    @staticmethod
+    def _anillos(g):
+        polys = g['coordinates'] if g['type'] == 'MultiPolygon' else [g['coordinates']]
+        return [p[0] for p in polys]
+
+    def _indice_pol(self, fc, campo):
+        out = []
+        for f in fc['features']:
+            an = self._anillos(f['geometry'])
+            xs = [x for a in an for x, _ in a]
+            ys = [y for a in an for _, y in a]
+            out.append((min(xs), min(ys), max(xs), max(ys), an, f['properties'][campo]))
+        return out
+
+    @staticmethod
+    def _dentro(x, y, anillo):
+        ins = False
+        j = len(anillo) - 1
+        for i in range(len(anillo)):
+            xi, yi = anillo[i]
+            xj, yj = anillo[j]
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi:
+                ins = not ins
+            j = i
+        return ins
+
+    def punto(self, lat, lon):
+        """(municipio, barrio) que contienen el punto; '' si no cae en ninguno."""
+        if lat is None or lon is None or (isinstance(lat, float) and math.isnan(lat)):
+            return '', ''
+        if not hasattr(self, '_ix_mun'):
+            self._ix_mun = self._indice_pol(self.geo['municipios'], 'mun')
+            self._ix_bar = self._indice_pol(self.geo['barrios'], 'nombre')
+            ref = getattr(self, 'ref', None) or {}
+            self._ix_cal = self._indice_pol(ref['barrios'], 'barrio') if ref.get('barrios') else []  # barrios de las 3 cabeceras
+
+        def buscar(ix):
+            for x0, y0, x1, y1, an, nom in ix:
+                if x0 <= lon <= x1 and y0 <= lat <= y1 and any(self._dentro(lon, lat, a) for a in an):
+                    return nom
+            return ''
+        return buscar(self._ix_mun), buscar(self._ix_bar) or buscar(self._ix_cal)
+
+    def completar_lugar(self, df, col_mun='mun', col_bar='barrio'):
+        """Llena municipio y barrio vacíos a partir de las coordenadas."""
+        n = 0
+        for i, r in df.iterrows():
+            if (not r[col_mun] or not r[col_bar]) and pd.notna(r['lat']) and pd.notna(r['lon']):
+                mu, ba = self.punto(float(r['lat']), float(r['lon']))
+                if not r[col_mun] and mu:
+                    df.at[i, col_mun] = mu
+                    n += 1
+                if not r[col_bar] and ba:
+                    df.at[i, col_bar] = ba
+        return n
+
+    def nombre_barrio(self, texto, mun_nombre=''):
+        """Corrige el nombre de un barrio escrito a mano contra la capa de barrios de San José (tildes, letras dañadas)."""
+        t = _s(texto)
+        if not t or (mun_nombre and mun_nombre != 'San José del Guaviare'):
+            return t.replace('\ufffd', 'í')  # letra dañada por la exportación; lo más común en nombres es la í
+        if '\ufffd' in t:
+            rx = re.compile('^' + re.escape(t).replace('\ufffd', '.') + '$', re.I)
+            for p in (f['properties'] for f in self.geo['barrios']['features']):
+                if rx.match(p['nombre']):
+                    return p['nombre']
+            return t.replace('\ufffd', 'í')
+        b = self._buscar(self.ix_bar, clave(t))
+        return self.unidades[b]['nombre'] if b else t
+
     def resolver(self, u):
         return self.alias.get(u, u)
 
@@ -385,6 +456,33 @@ def coord_ok(v, tipo):
     return round(n, 6) if ok(n) else None
 
 
+def coord_fix(v, tipo):
+    """Coordenada en grados; repara las que perdieron el punto decimal (p. ej. 2556559367 -> 2.556559367, -726397826 -> -72.6397826)."""
+    t = _s(v).replace(',', '.')
+    if not t:
+        return None
+    ok = (lambda x: -1 < x < 5) if tipo == 'lat' else (lambda x: -76 < x < -68)
+    try:
+        n = float(t)
+        if ok(n):
+            return round(n, 7)
+    except ValueError:
+        pass
+    neg = t.strip().startswith('-')
+    d = re.sub(r'\D', '', t)
+    if not d:
+        return None
+    for ent in ((1, 0) if tipo == 'lat' else (2,)):
+        cand = (d[:ent] + '.' + d[ent:]) if ent else ('0.' + d)
+        try:
+            x = float(cand) * (-1 if neg else 1)
+        except ValueError:
+            continue
+        if ok(x):
+            return round(x, 7)
+    return None
+
+
 def lugar_txt(f, m):
     urb = m.get('area') and _s(f[m['area']]) == '1'
     orden = ['barrio', 'lugar', 'cpob'] if urb else ['lugar', 'barrio', 'cpob']
@@ -440,17 +538,17 @@ def procesar_sivigila(df: pd.DataFrame, m: dict, lug: Lugares, forzado=None):
 
 # ---------------------------------------------------------------- ovitrampas
 CAMPOS_OVI = {
-    'id': ['id_trampa', 'trampa', 'codigo_trampa', 'cod_trampa', 'no_trampa', 'numero_trampa', 'id'],
-    'fecha': ['fecha', 'fecha_revision', 'fecha_de_revision', 'fecha_inspeccion', 'fecha_visita'],
+    'id': ['id_trampa', 'trampa', 'codigo_trampa', 'cod_trampa', 'no_trampa', 'numero_trampa', 'trackingcode', 'tracking_code', 'id'],
+    'fecha': ['fecha', 'fecha_revision', 'fecha_de_revision', 'fecha_inspeccion', 'fecha_visita', 'takenat', 'taken_at', 'createdat'],
     'mun': ['municipio', 'mpio'],
     'barrio': ['barrio', 'sector', 'localidad'],
-    'tipo': ['tipo_pred', 'tipo_predio', 'tipo_de_predio', 'uso_predio'],
+    'tipo': ['tipo_pred', 'tipo_predio', 'tipo_de_predio', 'uso_predio', 'locationtype', 'location_type'],
     'pos': ['positivo', 'positiva', 'resultado', 'estado'],
-    'huevos': ['huevos', 'n_huevos', 'no_huevos', 'cantidad_huevos'],
-    'larvas': ['larvas', 'n_larvas'],
-    'pupas': ['pupas', 'n_pupas'],
-    'lat': ['lat', 'latitud', 'y', 'coord_y'],
-    'lon': ['lon', 'long', 'longitud', 'x', 'coord_x'],
+    'huevos': ['huevos', 'n_huevos', 'no_huevos', 'cantidad_huevos', 'effectiveeggcount', 'effective_egg_count', 'eggcount', 'egg_count'],
+    'larvas': ['larvas', 'n_larvas', 'haslarvae', 'has_larvae'],
+    'pupas': ['pupas', 'n_pupas', 'haspupae', 'has_pupae'],
+    'lat': ['lat', 'latitud', 'latitude', 'y', 'coord_y'],
+    'lon': ['lon', 'long', 'longitud', 'longitude', 'x', 'coord_x'],
 }
 ETQ_OVI = {'id': 'Código de la trampa', 'fecha': 'Fecha de revisión', 'mun': 'Municipio', 'barrio': 'Barrio', 'tipo': 'Tipo de predio',
            'pos': 'Positiva (1/0, Sí/No)', 'huevos': 'Huevos', 'larvas': 'Larvas', 'pupas': 'Pupas', 'lat': 'Latitud', 'lon': 'Longitud'}
@@ -460,6 +558,11 @@ def fecha_iso(v) -> str:
     if isinstance(v, (datetime, date, pd.Timestamp)):
         return v.strftime('%Y-%m-%d')
     t = _s(v)
+    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}.*Z$', t):  # hora UTC (OviLab, Epicollect): pasar a hora de Colombia
+        try:
+            return (datetime.fromisoformat(t[:19]) - timedelta(hours=5)).strftime('%Y-%m-%d')
+        except ValueError:
+            pass
     m = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', t)
     if m:
         return f'{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}'
@@ -472,6 +575,23 @@ def fecha_iso(v) -> str:
     return ''
 
 
+TIPO_PRED = {'RESIDENTIAL': 'Residencial', 'COMMUNITARY': 'Comunitario', 'COMMERCIAL': 'Comercial', 'INSTITUTIONAL': 'Institución'}
+
+
+def _cant(v):
+    t = _s(v).lower()
+    if t in ('true', 'verdadero', 'si', 'sí'):
+        return 1
+    if t in ('false', 'falso', 'no'):
+        return 0
+    return _num(v, 0)
+
+
+def es_ovilab(df: pd.DataFrame) -> bool:
+    cols = {hnorm(c) for c in df.columns}
+    return {'trackingcode', 'takenat'} <= cols
+
+
 def procesar_ovi(df: pd.DataFrame, m: dict):
     filas, sin_id = [], 0
     for f in df.to_dict('records'):
@@ -480,9 +600,9 @@ def procesar_ovi(df: pd.DataFrame, m: dict):
             sin_id += 1
             continue
         fecha = fecha_iso(f[m['fecha']]) if m.get('fecha') else ''
-        hv = _num(f[m['huevos']], 0) if m.get('huevos') else 0
-        lv = _num(f[m['larvas']], 0) if m.get('larvas') else 0
-        pp = _num(f[m['pupas']], 0) if m.get('pupas') else 0
+        hv = _cant(f[m['huevos']]) if m.get('huevos') else 0
+        lv = _cant(f[m['larvas']]) if m.get('larvas') else 0
+        pp = _cant(f[m['pupas']]) if m.get('pupas') else 0
         if m.get('pos') and _s(f[m['pos']]):
             t = norm(f[m['pos']])
             pos = 1 if (t == '1' or t[:1] == 'S' or t.startswith('POS')) else 0
@@ -490,8 +610,8 @@ def procesar_ovi(df: pd.DataFrame, m: dict):
             pos = 1 if hv + lv + pp > 0 else 0
         filas.append({'id': id_, 'fecha': fecha, 'mun': _s(f[m['mun']]) if m.get('mun') else '',
                       'barrio': re.sub(r'\s+', ' ', _s(f[m['barrio']])) if m.get('barrio') else '',
-                      'tipo': _s(f[m['tipo']]) if m.get('tipo') else '', 'pos': pos, 'huevos': hv, 'larvas': lv, 'pupas': pp,
-                      'lat': _num(f[m['lat']]) if m.get('lat') else None, 'lon': _num(f[m['lon']]) if m.get('lon') else None})
+                      'tipo': TIPO_PRED.get(_s(f[m['tipo']]).upper(), _s(f[m['tipo']])) if m.get('tipo') else '', 'pos': pos, 'huevos': hv, 'larvas': lv, 'pupas': pp,
+                      'lat': coord_fix(f[m['lat']], 'lat') if m.get('lat') else None, 'lon': coord_fix(f[m['lon']], 'lon') if m.get('lon') else None})
     return pd.DataFrame(filas, columns=COLS_OVI), sin_id
 
 
@@ -500,6 +620,66 @@ def col_ipo(v):
         if v <= mx:
             return c
     return CLASES_IPO[-1][2]
+
+
+# ---------------------------------------------------------------- trampas AGO (Epicollect5, proyecto SSG-AGO)
+COLS_AGO = ['fecha', 'mun', 'sector', 'barrio', 'manzana', 'uso', 'visita', 'lugar_inst', 'codigo', 'insp', 'pos',
+            'aedes1', 'aedes2', 'otros', 'lat', 'lon']
+CAMPOS_AGO = {  # expresiones sobre el nombre normalizado de la columna (sin el número de pregunta)
+    'fecha': r'^(\d+_)?fecha$', 'mun': r'municipio', 'sector': r'^(\d+_)?sector', 'barrio': r'barrio', 'manzana': r'manzana',
+    'uso': r'uso_del_predio', 'visita': r'visita_para', 'lugar_inst': r'lugar_de_instala', 'codigo': r'c_?digo_ago|cdigo_ago|codigo_ago',
+    'insp': r'trampa_ago_inspec', 'pos': r'ago_positiva', 'otros': r'cantidad_de_otros',
+    'lat': r'^lat_', 'lon': r'^long_', 'N': r'^utm_northing', 'E': r'^utm_easting', 'Z': r'^utm_zone',
+}
+ETQ_AGO = {'aedes1': 'Aedes · conteo 1 (pregunta 19)', 'aedes2': 'Aedes · conteo 2 (pregunta 20)', 'otros': 'Otros mosquitos'}
+
+
+def es_ago(df: pd.DataFrame) -> bool:
+    cols = ' '.join(hnorm(c) for c in df.columns)
+    return 'ago_positiva' in cols or 'trampa_ago' in cols
+
+
+def mapear_ago(df: pd.DataFrame) -> dict:
+    m = {}
+    norm_cols = [(hnorm(c), c) for c in df.columns]
+    for campo, rx in CAMPOS_AGO.items():
+        for h, c in norm_cols:
+            if re.search(rx, h):
+                m[campo] = c
+                break
+    aedes = [c for h, c in norm_cols if re.search(r'cantidad_de_aedes', h)]
+    if aedes:
+        m['aedes1'] = aedes[0]
+    if len(aedes) > 1:
+        m['aedes2'] = aedes[1]
+    return m
+
+
+def _barrio_txt(v):
+    t = _s(v).strip().strip('"').strip()
+    return t.split(',')[0].strip() if t else ''
+
+
+def procesar_ago(df: pd.DataFrame, m: dict):
+    filas = []
+    for f in df.to_dict('records'):
+        g = lambda c: f[m[c]] if m.get(c) else ''
+        lat = lon = None
+        N, E = _num(g('N')), _num(g('E'))
+        if N and E:
+            la, lo = utm2ll(N, E, _s(g('Z')) or '18N')
+            if -1 < la < 5 and -76 < lo < -68:
+                lat, lon = round(la, 6), round(lo, 6)
+        if lat is None:
+            lat, lon = coord_fix(g('lat'), 'lat'), coord_fix(g('lon'), 'lon')
+        insp = sino(g('insp'))
+        pos = sino(g('pos'))
+        mun = mun_de(g('mun'))
+        filas.append({'fecha': fecha_iso(g('fecha')), 'mun': mun['nombre'] if mun else _s(g('mun')), 'sector': _s(g('sector')),
+                      'barrio': _barrio_txt(g('barrio')), 'manzana': _s(g('manzana')), 'uso': _s(g('uso')), 'visita': _s(g('visita')),
+                      'lugar_inst': _s(g('lugar_inst')), 'codigo': _s(g('codigo')), 'insp': insp, 'pos': pos,
+                      'aedes1': _num(g('aedes1')), 'aedes2': _num(g('aedes2')), 'otros': _num(g('otros')), 'lat': lat, 'lon': lon})
+    return pd.DataFrame(filas, columns=COLS_AGO)
 
 
 # ---------------------------------------------------------------- Epicollect5 (encuesta larvaria)

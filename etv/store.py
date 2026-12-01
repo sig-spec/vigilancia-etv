@@ -19,7 +19,7 @@ import pandas as pd
 import requests
 
 RAIZ = Path(__file__).resolve().parent.parent / 'datos'
-TIPOS = ('casos', 'ovi', 'larv', 'feb')
+TIPOS = ('casos', 'ovi', 'larv', 'feb', 'ago')
 
 
 class Almacen:

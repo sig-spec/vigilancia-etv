@@ -22,29 +22,45 @@ def mapa_base(centro=(2.1, -72.4), zoom=8):
     return m
 
 
-def capas_ref(m, geo, ref, encendidas=('muni', 'cab'), excluir=()):
-    """Capas de referencia. Se agregan en orden: polígonos primero y puntos/líneas encima."""
-    if 'manz' not in excluir and ref.get('manzanas'):
-        folium.GeoJson(ref['manzanas'], name='Manzanas DANE (población 2026)', show='manz' in encendidas,
+def capas_ref(m, geo, ref, encendidas=('muni', 'cab'), excluir=(), pesadas=()):
+    """Capas de referencia. Polígonos primero y líneas/puntos encima.
+    Livianas (siempre disponibles en el control de capas): sectores ETV, manzanas por sector, veredas, barrios, municipios, cabeceras.
+    Pesadas (solo si se piden en `pesadas`): 'manz' manzanas DANE con población, 'ipm' vulnerabilidad IPM, 'resg' resguardos, 'rios' drenajes."""
+    if 'resg' in pesadas and ref.get('resguardos'):
+        folium.GeoJson(ref['resguardos'], name='Resguardos indígenas', show='resg' in encendidas,
+                       style_function=lambda f: {'color': '#8d6e63', 'weight': 1.2, 'fillColor': '#d7b98e', 'fillOpacity': .25, 'dashArray': '4 3'},
+                       tooltip=folium.GeoJsonTooltip(['nombre', 'pueblo', 'municipio'], aliases=['Resguardo', 'Pueblo', 'Municipio'])).add_to(m)
+    if 'manz' in pesadas and ref.get('manzanas_dane'):
+        folium.GeoJson(ref['manzanas_dane'], name='Manzanas DANE (población 2026)', show='manz' in encendidas,
                        style_function=lambda f: {'color': '#5b6b7c', 'weight': .5, 'fillColor': '#3b76fb',
                                                  'fillOpacity': min(.55, (f['properties'].get('pob') or 0) / 250)},
-                       tooltip=folium.GeoJsonTooltip(['cod', 'mun', 'viv', 'pob'], aliases=['Manzana', 'Municipio', 'Viviendas', 'Población 2026'])).add_to(m)
-    if 'sec' not in excluir and ref.get('sectores_cal'):
-        folium.GeoJson(ref['sectores_cal'], name='Sectores ETV Calamar', show='sec' in encendidas,
-                       style_function=lambda f: {'color': AZUL, 'weight': 2, 'fillColor': PAL[(f['properties']['sector'] - 1) % len(PAL)], 'fillOpacity': .18},
-                       tooltip=folium.GeoJsonTooltip(['nombre', 'barrios', 'manz', 'viv'], aliases=['Sector', 'Barrios', 'Manzanas', 'Viviendas'])).add_to(m)
-    if 'mcal' not in excluir and ref.get('manzanas_cal'):
-        folium.GeoJson(ref['manzanas_cal'], name='Manzanas Calamar por sector', show='mcal' in encendidas,
-                       style_function=lambda f: {'color': PAL[(f['properties']['sector'] - 1) % len(PAL)], 'weight': 1, 'fillOpacity': .08},
-                       tooltip=folium.GeoJsonTooltip(['manzana', 'sector', 'barrio', 'viv'], aliases=['Manzana', 'Sector', 'Barrio', 'Viviendas'])).add_to(m)
+                       tooltip=folium.GeoJsonTooltip(['cod', 'mun', 'zona', 'viv', 'pob'], aliases=['Manzana DANE', 'Municipio', 'Zona', 'Viviendas', 'Población 2026'])).add_to(m)
+    if 'ipm' in pesadas and ref.get('ipm_manzana'):
+        cl = {'Alta': '#b23a48', 'Media': '#e3a33a', 'Baja': '#9cc9a5', 'Sin dato': '#e6ebf1'}
+        folium.GeoJson(ref['ipm_manzana'], name='Vulnerabilidad (IPM por manzana)', show='ipm' in encendidas,
+                       style_function=lambda f: {'color': '#8a9bb0', 'weight': .4, 'fillColor': cl.get(f['properties'].get('nivel'), '#e6ebf1'), 'fillOpacity': .7},
+                       tooltip=folium.GeoJsonTooltip(['cod', 'nivel', 'ipm'], aliases=['Manzana', 'Vulnerabilidad', 'IPM %'])).add_to(m)
+    if 'sec' not in excluir and ref.get('sectores'):
+        folium.GeoJson(ref['sectores'], name='Sectores ETV (San José, El Retorno, Calamar)', show='sec' in encendidas,
+                       style_function=lambda f: {'color': AZUL, 'weight': 2, 'fillColor': PAL[hash(f['properties']['mun'] + str(f['properties']['sector'])) % len(PAL)],
+                                                 'fillOpacity': .15},
+                       tooltip=folium.GeoJsonTooltip(['mun', 'nombre', 'barrios', 'viviendas', 'riesgo'], aliases=['Municipio', 'Sector', 'Barrios', 'Viviendas', 'Nivel'])).add_to(m)
+    if 'mzs' not in excluir and ref.get('manzanas_sector'):
+        folium.GeoJson(ref['manzanas_sector'], name='Manzanas por sector ETV', show='mzs' in encendidas,
+                       style_function=lambda f: {'color': '#455a64', 'weight': .7, 'fillColor': '#90a4ae', 'fillOpacity': .08},
+                       tooltip=folium.GeoJsonTooltip(['mun', 'sector', 'barrio', 'manzana', 'viviendas'], aliases=['Municipio', 'Sector', 'Barrio', 'Manzana', 'Viviendas'])).add_to(m)
     if 'ver' not in excluir:
         folium.GeoJson(geo['veredas'], name='Veredas (límite)', show='ver' in encendidas,
                        style_function=lambda f: {'color': '#6b7f95', 'weight': .8, 'fill': False, 'dashArray': '3 3'},
                        tooltip=folium.GeoJsonTooltip(['nombre', 'mun'], aliases=['Vereda', 'Municipio'])).add_to(m)
     if 'bar' not in excluir:
-        folium.GeoJson(geo['barrios'], name='Barrios San José (límite)', show='bar' in encendidas,
+        folium.GeoJson(ref.get('barrios') or geo['barrios'], name='Barrios (San José, El Retorno, Calamar)', show='bar' in encendidas,
                        style_function=lambda f: {'color': '#3b76fb', 'weight': 1.2, 'fill': False},
-                       tooltip=folium.GeoJsonTooltip(['nombre'], aliases=['Barrio'])).add_to(m)
+                       tooltip=folium.GeoJsonTooltip(['barrio', 'mun'] if ref.get('barrios') else ['nombre'],
+                                                     aliases=['Barrio', 'Municipio'] if ref.get('barrios') else ['Barrio'])).add_to(m)
+    if 'rios' in pesadas and ref.get('drenajes'):
+        folium.GeoJson(ref['drenajes'], name='Ríos (drenaje doble)', show='rios' in encendidas, interactive=False,
+                       style_function=lambda f: {'color': '#4a90c2', 'weight': .6, 'fillColor': '#a9d0ec', 'fillOpacity': .8}).add_to(m)
     if 'muni' not in excluir:
         folium.GeoJson(geo['municipios'], name='Límite municipal (DANE)', show='muni' in encendidas, interactive=False,
                        style_function=lambda f: {'color': AZUL, 'weight': 2.4, 'fill': False, 'opacity': .95}).add_to(m)
@@ -95,6 +111,11 @@ def encuadrar(m, latlons, pad=0.01):
     m.fit_bounds([[min(la) - pad, min(lo) - pad], [max(la) + pad, max(lo) + pad]])
 
 
+def anillos(g):
+    polys = g['coordinates'] if g['type'] == 'MultiPolygon' else [g['coordinates']]
+    return [p[0] for p in polys]
+
+
 def limites(fc):
     xs, ys = [], []
     for f in fc['features']:
@@ -114,9 +135,19 @@ def estilo_fig(fig, titulo='', alto=330, leyenda_abajo=True):
         paper_bgcolor='white', plot_bgcolor='white', font=dict(family='Segoe UI, Arial', size=12, color='#102a43'),
         legend=dict(orientation='h', y=-0.18, x=0) if leyenda_abajo else None, bargap=.18,
         separators=',.')
-    fig.update_xaxes(showgrid=False, linecolor=LINEA)
+    fig.update_xaxes(showgrid=False, linecolor=LINEA, type='category' if _meses(fig) else None)
     fig.update_yaxes(gridcolor='#e6ebf1', zeroline=False)
     return fig
+
+
+def _meses(fig):
+    """True si el eje X son meses AAAA-MM (se muestran como categorías, sin huecos de fechas)."""
+    import re
+    for tr in fig.data:
+        xs = list(tr.x) if tr.x is not None else []
+        if xs and all(isinstance(x, str) and re.match(r'^\d{4}-\d{2}$', x) for x in xs):
+            return True
+    return False
 
 
 def cfg_png(nombre):
