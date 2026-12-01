@@ -108,9 +108,44 @@ def geo_ref():
 GEO, REF = geo_ref()
 
 
+@st.cache_data(show_spinner=False)
+def capas_gdb():
+    """Capas de la GDB PNEET (barrios, sectores, manzanas, IPM, resguardos, drenajes) convertidas a GeoJSON."""
+    out = {}
+    for p in sorted((RAIZ / 'capas').glob('*.geojson')):
+        if p.stem != 'predios':
+            out[p.stem] = json.loads(p.read_text(encoding='utf-8'))
+    cen = RAIZ / 'capas' / 'manzanas_centroides.json'
+    return out, (json.loads(cen.read_text()) if cen.exists() else None)
+
+
+@st.cache_data(show_spinner='Cargando predios…')
+def predios_por_vereda():
+    p = RAIZ / 'capas' / 'predios.geojson'
+    if not p.exists():
+        return {}
+    out = {}
+    for f in json.loads(p.read_text(encoding='utf-8'))['features']:
+        out.setdefault(f['properties'].get('ver') or '', []).append(f)
+    return out
+
+
+_capas, _centroides = capas_gdb()
+REF = {**REF, **_capas}
+if _centroides:
+    GEO = {**GEO, 'manzanas': _centroides}
+POB_VER = {}
+for _f in REF.get('veredas', {}).get('features', []):
+    _p = _f['properties']
+    if _p.get('id'):
+        POB_VER[_p['id']] = POB_VER.get(_p['id'], 0) + (_p.get('pob') or 0)
+
+
 @st.cache_resource(show_spinner=False)
 def lugares(alias_json: str):
-    return C.Lugares(GEO, json.loads(alias_json))
+    lug = C.Lugares(GEO, json.loads(alias_json))
+    lug.ref = REF
+    return lug
 
 
 @st.cache_data(show_spinner='Cargando datos…')
@@ -138,13 +173,16 @@ def datos(version: str, alias_json: str):
         feb = feb.fillna({'mun': '', 'lugar': '', 'ini': ''})
         feb['u'] = [lug.unidad_lugar(mm, l, '') for mm, l in zip(feb['mun'], feb['lugar'])]
         feb['mun_n'] = [(C.mun_de(mm) or {}).get('nombre') or (lug.unidades.get(u) or {}).get('mun', '') for mm, u in zip(feb['mun'], feb['u'])]
-    return casos, ovi, larv, feb
+    ago = Almacen.leer('ago')
+    if len(ago):
+        ago = ago.fillna({'fecha': '', 'mun': '', 'barrio': '', 'codigo': '', 'visita': '', 'uso': ''})
+    return casos, ovi, larv, feb, ago
 
 
 ALIAS = Almacen.leer_json('alias.json', {})
 ALIAS_JSON = json.dumps(ALIAS, sort_keys=True)
 LUG = lugares(ALIAS_JSON)
-CASOS, OVI, LARV, FEB = datos(Almacen.version(), ALIAS_JSON)
+CASOS, OVI, LARV, FEB, AGO = datos(Almacen.version(), ALIAS_JSON)
 
 
 def anios_ev(ev):
@@ -229,7 +267,11 @@ def pagina_tablero():
 
     color = lambda v: '#f4f7fb' if not v else rampa(info['color'], clase(v), len(ct))
     m = M.mapa_base()
-    tt = lambda p, v: f"<b>{p['nombre']}</b><br>{LUG.unidades.get(p['id'], {}).get('tipo', '')} · {LUG.unidades.get(p['id'], {}).get('mun', '')}<br>Casos: <b>{v or 0}</b>"
+    def tt(p, v):
+        u = LUG.unidades.get(p['id'], {})
+        pob = POB_VER.get(p['id'])
+        extra = (f"<br>Población SISBEN 2020: {C.fmt(pob)}" + (f" · <b>{C.fmt((v or 0) / pob * 1000, 1)} por 1.000 hab.</b>" if pob else '')) if pob is not None else ''
+        return f"<b>{p['nombre']}</b><br>{u.get('tipo', '')} · {u.get('mun', '')}<br>Casos: <b>{v or 0}</b>{extra}"
     filtro_mun = (lambda p: (LUG.unidades.get(p['id'], {}).get('mun') == mun)) if mun else (lambda p: True)
     M.coropleta(m, GEO['veredas'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Veredas')
     M.coropleta(m, GEO['barrios'], lambda p: conteo.get(p['id']) if filtro_mun(p) else None, color, tt, 'Barrios San José')
@@ -409,7 +451,7 @@ def foco(pts):
 
 def pagina_analisis():
     tipos = {'buffer': '◎ Radio de acción', 'cluster': '⬡ Conglomerados', 'calor': '🔥 Mapa de calor',
-             'tasa': '▦ Incidencia por barrio', 'persist': '▤ Persistencia', 'riesgo': '⚑ Estratificación de riesgo'}
+             'tasav': '▦ Incidencia por vereda', 'tasa': '▦ Incidencia por barrio', 'persist': '▤ Persistencia', 'riesgo': '⚑ Estratificación de riesgo'}
     tipo = st.segmented_control('Análisis', list(tipos), format_func=tipos.get, default='buffer', key='a_tipo') or 'buffer'
     evs = [e for e in C.EV if (CASOS.ev == e).any()] + [e for e in FUENTES_EXTRA if (len(LARV) if e == 'vpos' else len(FEB))]
     nombre_ev = lambda e: (C.EV.get(e) or FUENTES_EXTRA[e])['nombre']
@@ -440,6 +482,16 @@ def pagina_analisis():
             rad = c[3].slider('Suavizado (píxeles)', 8, 50, 22, key='a_cal')
             an_calor(pts, rad, nombre_ev(ev), sub)
         nota_ubic(sin_c, n_aprox, aprox)
+    elif tipo == 'tasav':
+        evp = [e for e in C.EV if (CASOS.ev == e).any()]
+        c = st.columns([1.2, 1, 1.6, 2])
+        ev = c[0].selectbox('Evento', evp, index=evp.index('malaria') if 'malaria' in evp else 0, format_func=nombre_ev, key='a_vev')
+        an = anios_ev(ev)
+        anio = c[1].selectbox('Año', ['Promedio anual'] + [str(a) for a in reversed(an)], index=1 if an else 0, key='a_van')
+        s1, s2 = c[2].slider('Semanas', 1, 53, (1, 53), key='a_vse')
+        pmin = c[3].number_input('Población mínima para calcular la tasa', 0, 1000, 50, 10, key='a_vpm',
+                                 help='Con muy pocos habitantes registrados, unos pocos casos dan tasas desproporcionadas.')
+        an_tasa_vereda(ev, None if anio == 'Promedio anual' else int(anio), s1, s2, pmin)
     elif tipo == 'tasa':
         c = st.columns([1, 1.6, 3])
         an = anios_ev('dengue')
@@ -677,6 +729,52 @@ def an_tasa(anio, s1, s2):
         st.caption('Población 2026 estimada con las viviendas de las manzanas DANE. Solo casos ubicados en barrios de San José.')
 
 
+def an_tasa_vereda(ev, anio, s1, s2, pmin=50):
+    info = C.EV[ev]
+    d = CASOS[(CASOS.ev == ev) & CASOS.u.str.startswith('V:') & CASOS['sem'].between(s1, s2) & ((CASOS.anio == anio) if anio else True)]
+    c = d.groupby('u').size().to_dict()
+    n_an = 1 if anio else max(1, len(anios_ev(ev)))
+    tasa = lambda p: None if (POB_VER.get(p['id']) or 0) < max(1, pmin) else c.get(p['id'], 0) / POB_VER[p['id']] * 1000 / n_an
+    vals = sorted(v for f in GEO['veredas']['features'] if (v := tasa(f['properties'])) and v > 0)
+    q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))] if vals else 0
+    cts = [q(.25), q(.5), q(.75), vals[-1] if vals else 1]
+    cols = ['#f4f7fb'] + [C.mezclar('#ffffff', info['color'], t) for t in (.3, .55, .8, 1)]
+
+    def color(v):
+        if v is None:
+            return '#e6ebf1'
+        if v == 0:
+            return cols[0]
+        for i, ct in enumerate(cts):
+            if v <= ct:
+                return cols[i + 1]
+        return cols[-1]
+
+    st.markdown(f'### Incidencia de {info["nombre"].lower()} por vereda (casos por 1.000 habitantes)')
+    st.caption(f'{anio or "Promedio anual de todos los años"} · SE {s1}–{s2} · población SISBEN 2020 por vereda')
+    m = M.mapa_base()
+    M.coropleta(m, GEO['veredas'], tasa, color,
+                lambda p, v: (f"<b>{p['nombre']}</b> ({p['mun']})<br>Casos: {c.get(p['id'], 0)}<br>Población 2020: {C.fmt(POB_VER.get(p['id']))}<br>"
+                              f"<b>Tasa: {C.fmt(v, 1) if v is not None else 's/d'} por 1.000 hab.</b>"), 'Incidencia por vereda')
+    M.capas_ref(m, GEO, REF, encendidas=('muni', 'cab'), excluir=('ver',))
+    f1 = lambda v: C.fmt(v, 1)
+    M.leyenda(m, 'Casos por 1.000 hab.', puntos=[(M.AZUL, 'Cabecera municipal')], lineas=[(M.AZUL, 'Límite municipal')],
+              poligonos=[(cols[0], '0')] + [(cols[i + 1], f'{f1(cts[i - 1]) if i else "0"}–{f1(cts[i])}') for i in range(4)] + [('#e6ebf1', f'Menos de {pmin} habitantes registrados')])
+    m.fit_bounds(M.limites(GEO['municipios']))
+    cmap, cres = st.columns([2, 1.2])
+    with cmap:
+        ver_mapa(m, 620, 'm_tasav')
+    with cres:
+        ls = pd.DataFrame([{'Vereda': f['properties']['nombre'], 'Municipio': f['properties']['mun'], 'Casos': c.get(f['properties']['id'], 0),
+                            'Población': POB_VER.get(f['properties']['id']), 'Tasa x 1.000': round(tasa(f['properties']), 2)}
+                           for f in GEO['veredas']['features'] if tasa(f['properties']) is not None])
+        ls = ls.sort_values('Tasa x 1.000', ascending=False)
+        st.dataframe(ls, hide_index=True, width='stretch', height=470)
+        st.download_button('⬇ Tasa por vereda (CSV)', ls.to_csv(index=False, sep=';').encode('utf-8-sig'), f'incidencia_{ev}_veredas.csv')
+        st.caption('Población: SISBEN 2020 por vereda (geodatabase PNEET). Puede subestimar la población real; úsela para comparar veredas entre sí. '
+                   f'Las veredas con menos de {pmin} habitantes registrados se dejan en gris y fuera del listado.')
+
+
 def an_persist(ev):
     info = C.EV[ev]
     an = anios_ev(ev)
@@ -762,7 +860,14 @@ def an_riesgo():
 
 
 # =============================================================== 3. AEDES · OVITRAMPAS
-def pagina_ovitrampas():
+def pagina_aedes():
+    # Se usa un selector y no pestañas: un mapa dentro de una pestaña oculta se dibuja con el encuadre equivocado.
+    sec = st.segmented_control('Vigilancia de Aedes', ['ovi', 'ago'], default='ovi', key='aedes_sec',
+                               format_func={'ovi': '🥚 Ovitrampas (huevos)', 'ago': '🪤 Trampas AGO (adultos)'}.get) or 'ovi'
+    seccion_ovitrampas() if sec == 'ovi' else seccion_ago()
+
+
+def seccion_ovitrampas():
     if not len(OVI):
         st.warning('Todavía no hay revisiones de ovitrampas cargadas.')
         return
@@ -777,7 +882,7 @@ def pagina_ovitrampas():
     n, pos, hv = len(r), int(r.pos.sum()), float(r.huevos.sum())
     ipo = pos / n * 100 if n else 0
     k = st.columns(4)
-    kpi(k[0], C.fmt(ipo, 1) + ' %', 'Índice de positividad de ovitrampas (IPO)', C.col_ipo(ipo))
+    kpi(k[0], C.fmt(ipo, 1) + ' %', 'Índice de positividad de ovitrampas (IPO)', C.col_ipo(ipo))  # noqa
     kpi(k[1], C.fmt(n), f'Revisiones ({C.fmt(pos)} positivas)')
     kpi(k[2], C.fmt(r.id.nunique()), 'Trampas revisadas')
     kpi(k[3], C.fmt(hv / pos) if pos else '0', 'Huevos por trampa positiva (IDH)', '#7d3c98')
@@ -800,9 +905,11 @@ def pagina_ovitrampas():
     with c1:
         ver_mapa(m, 560, 'm_ovi')
     with c2:
-        b = r.groupby(r.barrio.replace('', 'Sin barrio')).agg(Trampas=('id', 'nunique'), Revisiones=('pos', 'size'), Positivas=('pos', 'sum'), Huevos=('huevos', 'sum'))
+        clave_b = r.barrio.where(r.barrio != '', 'Sin barrio') + ' · ' + r.mun.replace('', 's/m')
+        b = r.groupby(clave_b).agg(Trampas=('id', 'nunique'), Revisiones=('pos', 'size'), Positivas=('pos', 'sum'), Huevos=('huevos', 'sum'))
         b['IPO %'] = (b.Positivas / b.Revisiones * 100).round(1)
-        b = b.sort_values('IPO %', ascending=False).reset_index().rename(columns={'barrio': 'Barrio'})
+        b = b.sort_values('IPO %', ascending=False).reset_index().rename(columns={'index': 'Barrio · municipio', 'barrio': 'Barrio · municipio'})
+        b.columns = ['Barrio · municipio'] + list(b.columns[1:])
         st.dataframe(b, hide_index=True, width='stretch', height=520,
                      column_config={'IPO %': st.column_config.ProgressColumn('IPO %', format='%.1f', min_value=0, max_value=100)})
     mm = r[r.fecha != ''].groupby(r.fecha.str[:7]).agg(n=('pos', 'size'), pos=('pos', 'sum'), h=('huevos', 'sum'))
@@ -818,6 +925,83 @@ def pagina_ovitrampas():
         fig = go.Figure(go.Bar(x=[t for t, _, _ in C.CLASES_IPO], y=cuenta, text=cuenta, textposition='outside', marker_color=[c_ for _, _, c_ in C.CLASES_IPO]))
         grafico(M.estilo_fig(fig, 'Trampas por clase de IPO', 340), 'ovitrampas_clases')
     st.download_button('⬇ IPO por barrio (CSV)', b.to_csv(index=False, sep=';').encode('utf-8-sig'), 'ipo_barrios.csv')
+
+
+def seccion_ago():
+    if not len(AGO):
+        st.info('Todavía no hay registros de trampas AGO. Se cargan en **Cargar datos → Trampas AGO**.')
+        return
+    a = AGO[AGO.fecha != ''].copy()
+    meses = sorted(a.fecha.str[:7].unique())
+    c = st.columns([2.5, 1.2])
+    d1, d2 = c[0].select_slider('Periodo (mes)', options=meses, value=(meses[0], meses[-1]), key='g_per') if len(meses) > 1 else (meses[0], meses[0])
+    mun = c[1].selectbox('Municipio', ['Todos'] + sorted(x for x in a.mun.unique() if x), key='g_mun')
+    r = a[(a.fecha.str[:7] >= d1) & (a.fecha.str[:7] <= d2) & ((a.mun == mun) if mun != 'Todos' else True)].copy()
+    r['aedes'] = r.aedes1.fillna(0) + r.aedes2.fillna(0)
+    r['trampa'] = r.mun + '|' + r.codigo.astype(str)
+    ins = r[r.insp == 1]
+    npos = int((ins.pos == 1).sum())
+    ip = npos / len(ins) * 100 if len(ins) else 0
+    k = st.columns(5)
+    kpi(k[0], C.fmt(r.trampa.nunique()), f'Trampas AGO con registro ({C.fmt(int((r.visita.str.startswith("Instal")).sum()))} instalaciones)')
+    kpi(k[1], C.fmt(len(ins)), 'Inspecciones realizadas')
+    kpi(k[2], C.fmt(ip, 1) + ' %', f'Trampas positivas ({C.fmt(npos)} de {C.fmt(len(ins))} inspecciones)', C.col_ipo(ip))
+    kpi(k[3], C.fmt(ins.aedes.sum()), f'Aedes capturados · {C.fmt(ins.aedes.sum() / len(ins), 2) if len(ins) else "0"} por trampa inspeccionada', '#b23a48')
+    kpi(k[4], C.fmt(ins.otros.fillna(0).sum()), 'Otros mosquitos capturados', '#7d3c98')
+
+    m = M.mapa_base(zoom=15)
+    M.capas_ref(m, GEO, REF, encendidas=('muni', 'bar'), excluir=('ver',))
+    g = folium.FeatureGroup(name='Trampas AGO')
+    ult = r.sort_values('fecha').dropna(subset=['lat', 'lon']).groupby('trampa').agg(
+        lat=('lat', 'last'), lon=('lon', 'last'), barrio=('barrio', 'last'), mun=('mun', 'last'), uso=('uso', 'last'), lugar=('lugar_inst', 'last'))
+    est = ins.groupby('trampa').agg(n=('pos', 'size'), pos=('pos', 'sum'), aedes=('aedes', 'sum'), otros=('otros', 'sum'))
+    ult = ult.join(est, how='left')
+    for t_, p in ult.iterrows():
+        if pd.isna(p.n):
+            col, txt = '#8a9bb0', 'Instalada, sin inspección en el periodo'
+        elif p.pos > 0:
+            col, txt = '#b23a48', f'Positiva en {int(p.pos)} de {int(p.n)} inspecciones · {int(p.aedes)} Aedes'
+        else:
+            col, txt = '#2f7d4f', f'Negativa ({int(p.n)} inspecciones)'
+        folium.CircleMarker((p.lat, p.lon), radius=6 + min(10, math.sqrt(p.aedes or 0) * 2) if pd.notna(p.aedes) else 5, color='#102a43', weight=.8,
+                            fill=True, fill_color=col, fill_opacity=.9,
+                            tooltip=f'<b>AGO {t_.split("|")[1]}</b> · {p.barrio} ({p.mun})<br>{p.uso} · {p.lugar}<br>{txt}').add_to(g)
+    g.add_to(m)
+    M.leyenda(m, 'Trampas AGO', puntos=[('#b23a48', 'Positiva (tamaño según Aedes)'), ('#2f7d4f', 'Negativa'), ('#8a9bb0', 'Sin inspección en el periodo')],
+              lineas=[(M.AZUL, 'Límite municipal'), ('#3b76fb', 'Barrio')])
+    if len(ult):
+        gm = ult.groupby('mun').size()
+        sub = ult if mun != 'Todos' else ult[ult.mun == gm.idxmax()]
+        M.encuadrar(m, list(zip(sub.lat, sub.lon)), 0.002)
+    c1, c2 = st.columns([1.7, 1])
+    with c1:
+        ver_mapa(m, 560, 'm_ago')
+    with c2:
+        clave_b = ins.barrio.where(ins.barrio != '', 'Sin barrio') + ' · ' + ins.mun
+        b = ins.groupby(clave_b).agg(Trampas=('trampa', 'nunique'), Inspecciones=('pos', 'size'), Positivas=('pos', 'sum'), Aedes=('aedes', 'sum'))
+        b['% positivas'] = (b.Positivas / b.Inspecciones * 100).round(1)
+        b['Aedes por inspección'] = (b.Aedes / b.Inspecciones).round(2)
+        b = b.sort_values('% positivas', ascending=False).reset_index()
+        b.columns = ['Barrio · municipio'] + list(b.columns[1:])
+        st.dataframe(b, hide_index=True, width='stretch', height=520,
+                     column_config={'% positivas': st.column_config.ProgressColumn('% positivas', format='%.1f', min_value=0, max_value=100)})
+    c1, c2 = st.columns([1.6, 1])
+    with c1:
+        mm = ins.groupby(ins.fecha.str[:7]).agg(n=('pos', 'size'), pos=('pos', 'sum'), aedes=('aedes', 'sum'))
+        fig = go.Figure([go.Bar(x=mm.index, y=(mm.aedes / mm.n).round(2), name='Aedes por inspección', marker_color=C.mezclar('#ffffff', '#b23a48', .55), yaxis='y2'),
+                         go.Scatter(x=mm.index, y=(mm.pos / mm.n * 100).round(1), name='% trampas positivas', mode='lines+markers', line=dict(color=M.AZUL, width=2.4))])
+        fig.update_layout(yaxis=dict(title='% positivas', range=[0, 100]), yaxis2=dict(title='Aedes por inspección', overlaying='y', side='right', showgrid=False))
+        grafico(M.estilo_fig(fig, 'Positividad y Aedes por inspección, por mes', 340), 'ago_mensual')
+    with c2:
+        tot = {C.ETQ_AGO['aedes1']: ins.aedes1.fillna(0).sum(), C.ETQ_AGO['aedes2']: ins.aedes2.fillna(0).sum(), 'Otros mosquitos': ins.otros.fillna(0).sum()}
+        fig = go.Figure(go.Bar(x=list(tot), y=list(tot.values()), text=[C.fmt(v) for v in tot.values()], textposition='outside',
+                               marker_color=['#b23a48', '#d26a1c', '#7d3c98']))
+        grafico(M.estilo_fig(fig, 'Mosquitos capturados', 340), 'ago_capturas')
+    sinc = int(r.lat.isna().sum())
+    st.markdown(f'<p class="nota">La positividad y las capturas se calculan sobre las inspecciones (no sobre las visitas de instalación). '
+                f'{C.fmt(sinc) + " registros sin coordenadas no aparecen en el mapa. " if sinc else ""}'
+                'Trampa AGO: ovitrampa grávida autocida, captura hembras adultas de Aedes.</p>', unsafe_allow_html=True)
+    st.download_button('⬇ Trampas AGO por barrio (CSV)', b.to_csv(index=False, sep=';').encode('utf-8-sig'), 'ago_barrios.csv')
 
 
 # =============================================================== 4. ENCUESTA LARVARIA
@@ -916,7 +1100,104 @@ def pagina_encuesta():
         st.download_button('⬇ Índices por barrio/vereda (CSV)', tdf.to_csv(index=False, sep=';').encode('utf-8-sig'), 'indices_larvarios.csv')
 
 
-# =============================================================== 5. CARGAR DATOS
+# =============================================================== 5. VISOR DE CAPAS
+CAPAS_VISOR = {
+    'muni': 'Límites municipales', 'cab': 'Cabeceras municipales', 'ver': 'Veredas (límite)', 'vert': 'Veredas: población y territorio', 'resg': 'Resguardos indígenas', 'rios': 'Ríos (drenaje doble)',
+    'bar': 'Barrios (San José, El Retorno, Calamar)', 'sec': 'Sectores ETV', 'mzs': 'Manzanas por sector ETV',
+    'manz': 'Manzanas DANE con población 2026', 'ipm': 'Vulnerabilidad IPM por manzana', 'pred': 'Predios rurales (catastro, San José)',
+}
+
+
+def pagina_capas():
+    st.markdown('### Visor de capas de referencia')
+    st.caption('Capas de la geodatabase PNEET (MAGNA-SIRGAS origen nacional, convertidas a WGS84 para la web).')
+    c = st.columns([3, 1.3])
+    sel = c[0].multiselect('Capas', list(CAPAS_VISOR), default=['muni', 'cab', 'vert', 'bar', 'sec', 'mzs'], format_func=CAPAS_VISOR.get, key='v_capas')
+    zona = c[1].selectbox('Ir a', ['Todo el departamento', 'San José del Guaviare (casco urbano)', 'El Retorno (casco urbano)', 'Calamar (casco urbano)',
+                                   'Miraflores (casco urbano)'], key='v_zona')
+    pred = []
+    if 'pred' in sel:
+        pv = predios_por_vereda()
+        vers = sorted((v for v in pv if v), key=LUG.nombre)
+        vv = st.multiselect('Veredas para ver predios (son más de 12.000: elija una o varias)', vers, format_func=LUG.nombre, key='v_ver',
+                            max_selections=6)
+        for v in vv:
+            pred += pv.get(v, [])
+    tema = None
+    TEMAS = {'pob': ('Población SISBEN 2020', 'hab.'), 'p0_5': ('Población de 0 a 5 años', 'hab.'), 'p60': ('Población de 60 años o más', 'hab.'),
+             'bosque_pct': ('Bosque 2023 (% del área)', '%'), 'def_ha': ('Deforestación 2013–2024', 'ha'), 'def_2024': ('Deforestación 2024', 'ha')}
+    if 'vert' in sel:
+        tema = st.radio('Veredas: indicador', list(TEMAS), format_func=lambda k: TEMAS[k][0], horizontal=True, key='v_tema')
+    m = M.mapa_base()
+    if tema:
+        vals = sorted(f['properties'].get(tema) or 0 for f in REF['veredas']['features'])
+        vals = [v for v in vals if v > 0]
+        qs = [vals[min(len(vals) - 1, int(p * len(vals)))] for p in (.2, .4, .6, .8)] + [vals[-1]] if vals else [1]
+        base = '#2f7d4f' if tema == 'bosque_pct' else '#b23a48' if tema.startswith('def') else M.AZUL2
+        colv = lambda v: '#f4f7fb' if not v else C.mezclar('#ffffff', base, [.25, .45, .65, .82, 1][next((i for i, q in enumerate(qs) if v <= q), 4)])
+        M.coropleta(m, REF['veredas'], lambda p: p.get(tema) or 0, colv,
+                    lambda p, v: (f"<b>{p['nombre']}</b> ({p['mun']})<br>Población 2020: {C.fmt(p.get('pob'))} (0–5 años {C.fmt(p.get('p0_5'))}, 60+ {C.fmt(p.get('p60'))})<br>"
+                                  f"Área: {C.fmt(p.get('area_ha'))} ha · bosque 2023: {C.fmt(p.get('bosque_pct'), 1)} %<br>"
+                                  f"Deforestación 2013–2024: {C.fmt(p.get('def_ha'))} ha (2024: {C.fmt(p.get('def_2024'))} ha)"
+                                  + (f"<br>ZRC: {p['zrc']}" if p.get('zrc') else '') + (f"<br>Resguardo: {p['resg']}" if p.get('resg') else '')
+                                  + (f"<br>PNN: {p['pnn']}" if p.get('pnn') else '')), TEMAS[tema][0], opac=.8)
+    pesadas = tuple(k for k in ('manz', 'ipm', 'resg', 'rios') if k in sel)
+    excl = tuple(k for k in ('muni', 'cab', 'ver', 'bar', 'sec', 'mzs') if k not in sel)
+    M.capas_ref(m, GEO, REF, encendidas=tuple(sel), excluir=excl, pesadas=pesadas)
+    if pred:
+        folium.GeoJson({'type': 'FeatureCollection', 'features': pred}, name='Predios rurales',
+                       style_function=lambda f: {'color': '#6d4c41' if f['properties']['tipo'] == 'Formal' else '#c2185b', 'weight': .8,
+                                                 'fillColor': '#d7ccc8' if f['properties']['tipo'] == 'Formal' else '#f8bbd0', 'fillOpacity': .35},
+                       tooltip=folium.GeoJsonTooltip(['codigo', 'tipo', 'ha'], aliases=['Código catastral', 'Catastro', 'Hectáreas'])).add_to(m)
+    puntos, lineas, pols = [], [], []
+    if 'cab' in sel:
+        puntos.append((M.AZUL, 'Cabecera municipal'))
+    if 'muni' in sel:
+        lineas.append((M.AZUL, 'Límite municipal'))
+    if 'bar' in sel:
+        lineas.append(('#3b76fb', 'Barrio'))
+    if 'ver' in sel:
+        lineas.append(('#6b7f95', 'Vereda'))
+    if tema:
+        prev = 0
+        for i, q in enumerate(qs):
+            pols.append((C.mezclar('#ffffff', base, [.25, .45, .65, .82, 1][i]), f'{TEMAS[tema][0]}: {C.fmt(prev)}–{C.fmt(q)} {TEMAS[tema][1]}'))
+            prev = q
+    if 'sec' in sel:
+        pols.append((C.mezclar('#ffffff', M.PAL[1], .3), 'Sector ETV'))
+    if 'mzs' in sel:
+        pols.append(('#e3e8eb', 'Manzana por sector'))
+    if 'manz' in sel:
+        pols.append(('#9db9fb', 'Manzana DANE (más oscuro = más población)'))
+    if 'ipm' in sel:
+        pols += [('#b23a48', 'IPM alto'), ('#e3a33a', 'IPM medio'), ('#9cc9a5', 'IPM bajo'), ('#e6ebf1', 'IPM sin dato')]
+    if 'resg' in sel:
+        pols.append(('#e8d5ba', 'Resguardo indígena'))
+    if 'rios' in sel:
+        pols.append(('#a9d0ec', 'Río'))
+    if pred:
+        pols += [('#d7ccc8', 'Predio formal'), ('#f8bbd0', 'Predio informal')]
+    M.leyenda(m, 'Convenciones', puntos=puntos, lineas=lineas, poligonos=pols)
+    if pred:
+        xs = [x for f in pred for x, _ in M.anillos(f['geometry'])[0]]
+        ys = [y for f in pred for _, y in M.anillos(f['geometry'])[0]]
+        m.fit_bounds([[min(ys), min(xs)], [max(ys), max(xs)]])
+    elif zona == 'Todo el departamento':
+        m.fit_bounds(M.limites(GEO['municipios']))
+    else:
+        nom = zona.split(' (')[0]
+        ll = next(u['ll'] for u in LUG.unidades.values() if u.get('tipo') == 'Cabecera' and u['mun'] == nom)
+        m.fit_bounds([[ll[0] - .012, ll[1] - .014], [ll[0] + .012, ll[1] + .014]])
+    ver_mapa(m, 680, 'm_capas')
+    if pred:
+        dfp = pd.DataFrame([f['properties'] for f in pred])
+        st.caption(f'{C.fmt(len(dfp))} predios: {C.fmt(int((dfp.tipo == "Formal").sum()))} formales y {C.fmt(int((dfp.tipo == "Informal").sum()))} informales · '
+                   f'{C.fmt(dfp.ha.sum(), 1)} ha.')
+    st.markdown('<p class="nota">Fuente: geodatabase PNEET Guaviare (Secretaría de Salud, 2026): DANE (municipios, manzanas y población), IGAC (catastro rural), '
+                'sectorización ETV de la Secretaría de Salud, Agencia Nacional de Tierras (resguardos), IGAC (drenajes).</p>', unsafe_allow_html=True)
+
+
+# =============================================================== 6. CARGAR DATOS
 @st.cache_data(show_spinner='Leyendo el archivo…', max_entries=6)
 def leer_subido(nombre, datos_):
     return C.leer_tabla(nombre, datos_)
@@ -961,11 +1242,13 @@ def pagina_cargar():
             st.error('Clave incorrecta.')
         return
     st.caption(almacen.probar_github())
-    t1, t2, t3, t4, t5 = st.tabs(['SIVIGILA (casos)', 'Ovitrampas', 'Encuesta larvaria (Epicollect5)', 'Datos en la base', f'Sin ubicar'])
+    t1, t2, t6, t3, t4, t5 = st.tabs(['SIVIGILA (casos)', 'Ovitrampas / OviLab', 'Trampas AGO', 'Encuesta larvaria (Epicollect5)', 'Datos en la base', 'Sin ubicar'])
     with t1:
         cargar_sivigila()
     with t2:
         cargar_ovi()
+    with t6:
+        cargar_ago()
     with t3:
         cargar_ec5()
     with t4:
@@ -1048,12 +1331,21 @@ def cargar_ovi():
     except Exception as e:
         st.error(f'No se pudo leer el archivo: {e}')
         return
+    if C.es_ago(df):
+        st.warning('Este archivo es de **trampas AGO**: cárguelo en la pestaña *Trampas AGO*.')
+        return
+    if C.es_ovilab(df):
+        st.success('Formato **OviLab** reconocido: código de trampa = trackingCode, fecha = takenAt, huevos = effectiveEggCount. '
+                   'No se guardan nombres, direcciones, agentes ni fotos.')
     auto = C.mapear_cols(df, C.CAMPOS_OVI)
     m = selector_columnas(df, C.CAMPOS_OVI, C.ETQ_OVI, auto, 'co_', ['id', 'fecha'])
     if 'id' not in m or 'fecha' not in m:
         st.error('Indique al menos la columna del código de la trampa y la fecha.')
         return
     proc, sin_id = C.procesar_ovi(df, m)
+    n_ub = LUG.completar_lugar(proc)
+    if n_ub:
+        st.caption(f'Municipio y barrio asignados por coordenadas a {C.fmt(n_ub)} revisiones.')
     proc['k'] = proc.fecha.str[:7].str.replace('-', '').replace('', 'sinfecha')
     res = proc.groupby('k').agg(Revisiones=('id', 'size'), Positivas=('pos', 'sum')).reset_index()
     res['Mes'] = res.k.map(lambda k: 'Sin fecha' if k == 'sinfecha' else f'{k[:4]}-{k[4:]}')
@@ -1065,6 +1357,43 @@ def cargar_ovi():
         try:
             guardar_lote('ovi', {k: g.drop(columns='k') for k, g in proc.groupby('k')}, f.name)
             st.success(f'✓ Guardadas {C.fmt(len(proc))} revisiones.')
+        except Exception as e:
+            st.error(f'No se pudo guardar: {e}')
+
+
+def cargar_ago():
+    st.markdown('Suba la exportación de Epicollect5 del proyecto de **trampas AGO** (Excel o CSV). Cada **mes** del archivo reemplaza el mismo mes en la base. '
+                'No se guardan los nombres de las personas, las fotos ni las observaciones.')
+    f = st.file_uploader('Archivo de trampas AGO', type=['xls', 'xlsx', 'csv', 'txt'], key='up_g')
+    if not f:
+        return
+    try:
+        df = leer_subido(f.name, f.getvalue())
+    except Exception as e:
+        st.error(f'No se pudo leer el archivo: {e}')
+        return
+    if not C.es_ago(df):
+        st.error('No se reconocen las columnas de trampas AGO (por ejemplo "AGO_Positiva" o "Trampa_AGO_inspeccionada").')
+        return
+    m = C.mapear_ago(df)
+    faltan = [c for c in ('fecha', 'codigo', 'insp', 'pos') if c not in m]
+    if faltan:
+        st.error('Faltan columnas: ' + ', '.join(faltan))
+        return
+    proc = C.procesar_ago(df, m)
+    proc['barrio'] = [LUG.nombre_barrio(b, mu) for b, mu in zip(proc.barrio, proc.mun)]
+    proc['k'] = proc.fecha.str[:7].str.replace('-', '').replace('', 'sinfecha')
+    ins = proc[proc.insp == 1]
+    res = proc.groupby('k').agg(Registros=('codigo', 'size'), Inspecciones=('insp', lambda s: int((s == 1).sum())),
+                                Positivas=('pos', lambda s: int((s == 1).sum()))).reset_index()
+    res['Mes'] = res.k.map(lambda k: 'Sin fecha' if k == 'sinfecha' else f'{k[:4]}-{k[4:]}')
+    st.dataframe(res[['Mes', 'Registros', 'Inspecciones', 'Positivas']], hide_index=True, width='stretch')
+    st.caption(f'{C.fmt(len(proc))} registros · {C.fmt(len(ins))} inspecciones · {C.fmt(int((ins.pos == 1).sum()))} positivas · '
+               f'{C.fmt(int(proc.lat.notna().sum()))} con coordenadas · barrios: {", ".join(proc.barrio.value_counts().head(6).index)}')
+    if st.button('Guardar en la base', type='primary', key='sv_g'):
+        try:
+            guardar_lote('ago', {k: g.drop(columns='k') for k, g in proc.groupby('k')}, f.name)
+            st.success(f'✓ Guardados {C.fmt(len(proc))} registros de trampas AGO.')
         except Exception as e:
             st.error(f'No se pudo guardar: {e}')
 
@@ -1116,7 +1445,7 @@ def cargar_ec5():
 
 def datos_en_base():
     reg = Almacen.leer_json('registro.json', {})
-    nombres = {'casos': 'Casos', 'ovi': 'Ovitrampas', 'larv': 'Encuesta larvaria', 'feb': 'Pacientes con síntomas'}
+    nombres = {'casos': 'Casos', 'ovi': 'Ovitrampas', 'ago': 'Trampas AGO', 'larv': 'Encuesta larvaria', 'feb': 'Pacientes con síntomas'}
     filas = []
     for t in nombres:
         for k, info in Almacen.claves(t).items():
@@ -1178,7 +1507,8 @@ def sin_ubicar():
 import os
 _ini = os.environ.get('ETV_PAGINA', 'casos')  # solo para pruebas
 _pag = [(pagina_tablero, 'Casos', '📍', 'casos'), (pagina_analisis, 'Análisis espacial', '🗺️', 'analisis'),
-        (pagina_ovitrampas, 'Aedes · ovitrampas', '🦟', 'ovitrampas'), (pagina_encuesta, 'Encuesta larvaria', '🪣', 'encuesta'),
+        (pagina_aedes, 'Aedes · ovitrampas y AGO', '🦟', 'ovitrampas'), (pagina_encuesta, 'Encuesta larvaria', '🪣', 'encuesta'),
+        (pagina_capas, 'Capas', '🗂️', 'capas'),
         (pagina_cargar, 'Cargar datos', '⬆️', 'cargar')]
 pg = st.navigation([st.Page(f, title=t, icon=i, url_path=u, default=(u == _ini)) for f, t, i, u in _pag], position='top')
 pg.run()
