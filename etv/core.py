@@ -24,6 +24,7 @@ EV = {
               'codigos': {'420': 'Cutánea', '430': 'Mucosa', '440': 'Visceral'}},
     'chik': {'nombre': 'Chikunguña', 'color': '#7d3c98', 'det': 'Tipo de caso', 'codigos': {'217': None}},
     'zika': {'nombre': 'Zika', 'color': '#16a085', 'det': 'Tipo de caso', 'codigos': {'895': None}},
+    'apt': {'nombre': 'Agresiones por animales (rabia)', 'color': '#8d6e63', 'det': 'Exposición · animal', 'codigos': {'300': None}},
 }
 MUNS = [
     {'k': 'SAN JOSE DEL GUAVIARE', 'nombre': 'San José del Guaviare', 'cod': '001', 'pat': re.compile(r'SAN\s*JOSE')},
@@ -394,10 +395,12 @@ CAMPOS_SIVIGILA = {
     'especie': ['especie', 'esp_pla', 'plasmodium', 'especie_plasmodium'],
     'complic': ['complicaci', 'complicada'],
     'ajuste': ['ajuste', 'ajuste_'],
+    'exposicion': ['tipo_exp', 'tip_exp', 'tipo_exposicion', 'tipo_de_exposicion', 'clas_exp', 'cla_exp', 'exposicion', 'clasificacion_exposicion'],
+    'animal': ['tipo_animal', 'tip_ani', 'especie_animal', 'esp_animal', 'especie_an', 'animal', 'agresor', 'tipo_agresor', 'tipo_de_animal'],
     'lat': ['lat_dir', 'latitud', 'lat', 'coord_y', 'y', 'latitud_residencia'],
     'lon': ['long_dir', 'longitud', 'lon', 'long', 'coord_x', 'x', 'longitud_residencia'],
 }
-ETQ_SIVIGILA = {'evento': 'Evento (código o nombre)', 'anio': 'Año', 'semana': 'Semana epidemiológica',
+ETQ_SIVIGILA = {'exposicion': 'Tipo de exposición (agresiones, ev. 300)', 'animal': 'Animal agresor (ev. 300)', 'evento': 'Evento (código o nombre)', 'anio': 'Año', 'semana': 'Semana epidemiológica',
                 'municipio': 'Municipio de procedencia (o residencia)', 'lugar': 'Vereda', 'barrio': 'Barrio (o barrio/vereda)',
                 'cpob': 'Centro poblado', 'area': 'Área (cabecera, rural)', 'dpto': 'Departamento de procedencia', 'sexo': 'Sexo',
                 'edad': 'Edad', 'unimed': 'Unidad de medida de la edad', 'gredad': 'Grupo de edad', 'tipcas': 'Tipo de caso',
@@ -426,6 +429,8 @@ def ev_de(v, forzado=None):
         return 'chik', None
     if 'ZIKA' in n:
         return 'zika', None
+    if 'AGRESION' in n or 'RABIA' in n or 'MORDEDURA' in n:
+        return 'apt', None
     return None
 
 
@@ -516,6 +521,20 @@ def lugar_txt(f, m):
     return ''
 
 
+EXPOSICION = {'0': 'No exposición', '1': 'Leve', '2': 'Grave'}  # ficha SIVIGILA 300
+ANIMAL = {'1': 'Perro', '2': 'Gato'}
+
+
+def det_apt(exp, animal):
+    """Agresiones por animales (evento 300): 'Grave · Perro'. Códigos numéricos según la ficha 300 (verificar con la base)."""
+    e, a = _s(exp), _s(animal)
+    t = norm(e)
+    e = EXPOSICION.get(e, 'Grave' if 'GRAVE' in t else 'Leve' if 'LEVE' in t else 'No exposición' if 'NO' in t else (e or 'Sin dato'))
+    ta = norm(a)
+    a = ANIMAL.get(a, 'Perro' if 'PERRO' in ta or 'CANINO' in ta else 'Gato' if 'GATO' in ta or 'FELINO' in ta else (a.capitalize() if a else 'Sin dato'))
+    return f'{e} · {a}'
+
+
 def procesar_sivigila(df: pd.DataFrame, m: dict, lug: Lugares, forzado=None):
     filas = []
     desc = {'descartados': 0, 'otro_dpto': 0, 'sin_evento': 0, 'sin_anio': 0}
@@ -547,6 +566,8 @@ def procesar_sivigila(df: pd.DataFrame, m: dict, lug: Lugares, forzado=None):
             det = tip_cas(f[m['tipcas']]) if m.get('tipcas') else ''
         if ev == 'malaria' and m.get('complic') and _s(f[m['complic']]) == '1':
             det = 'Complicada'
+        if ev == 'apt':
+            det = det_apt(f[m['exposicion']] if m.get('exposicion') else '', f[m['animal']] if m.get('animal') else '')
         filas.append({'ev': ev, 'anio': int(anio), 'sem': int(sem), 'u': u,
                       'sexo': sexo(f[m['sexo']]) if m.get('sexo') else '', 'edad': grupo_edad(f, m),
                       'hosp': sino(f[m['hosp']]) if m.get('hosp') else None,
@@ -992,3 +1013,104 @@ def fmt(n, nd=0):
         return 's/d'
     s = f'{n:,.{nd}f}'
     return s.replace(',', 'X').replace('.', ',').replace('X', '.')
+
+
+# ---------------------------------------------------------------- micro territorialización (PNEET)
+PRIORIDADES = [('P1', 'Prioridad 1 – Alta', '#c0392b'), ('P2', 'Prioridad 2 – Media', '#e67e22'),
+               ('P3', 'Prioridad 3 – Baja', '#f4d03f'), ('P4', 'Prioridad 4 – Vigilancia', '#d5dbdb')]
+FOCOS_MAL = [('PER', 'Foco activo persistente', '#7d1f2e'), ('ACT', 'Foco activo', '#e74c3c'), ('RES', 'Foco residual no activo', '#f39c12'),
+             ('ELI', 'Eliminado (3 o más años sin casos)', '#27ae60'), ('SIN', 'Sin casos en el periodo', '#e5e8e8')]
+
+
+def clases_conteo(etq, cortes=(0, 2, 5, 10), color='#c0392b'):
+    """Categorías por número de casos: 'Sin casos', '1 a 2', '3 a 5', '6 a 10', 'Más de 10'."""
+    out = [('C0', f'{etq}: Sin casos', '#f4f7fb')]
+    prev = cortes[0]
+    tonos = [.3, .5, .75, 1]
+    for i, c in enumerate(list(cortes[1:]) + [None]):
+        out.append((f'C{i + 1}', f'{etq}: ' + (f'{prev + 1} a {c}' if c is not None else f'Más de {prev}'), mezclar('#ffffff', color, tonos[min(i, 3)])))
+        prev = c if c is not None else prev
+    return out
+
+
+def _clase_conteo(n, cortes):
+    if n <= cortes[0]:
+        return 'C0'
+    for i, c in enumerate(cortes[1:]):
+        if n <= c:
+            return f'C{i + 1}'
+    return f'C{len(cortes)}'
+
+
+def microterritorializar(unidades, anios_casos, Y, evento, ambito, pob=None, estrato=None, pf=None, graves=None, anios_datos=None):
+    """Clasifica unidades (veredas/resguardos o barrios) con los criterios PNEET.
+    unidades: [{'id','nombre','mun','tipo'}]; anios_casos: {id: {año: casos}}; Y: año de corte.
+    Devuelve (DataFrame, catálogo de clases, banderas)."""
+    pob = pob or {}
+    estrato = estrato or {}
+    pf = pf or {}
+    graves = graves or {}
+    filas = []
+    for u in unidades:
+        a = anios_casos.get(u['id'], {})
+        n = lambda y: a.get(y, 0)
+        rec = sum(n(y) for y in (Y - 2, Y - 1, Y))
+        anios5 = sum(1 for y in range(Y - 4, Y + 1) if n(y) > 0)
+        tot = sum(a.values())
+        p = pob.get(u['id']) or 0
+        filas.append({**u, 'casos_Y': n(Y), 'casos_rec': rec, 'anios5': anios5, 'total': tot, 'pob': p,
+                      'tasa': rec / p * 1000 / 3 if p else None, 'pf_Y': pf.get(u['id'], 0), 'graves': graves.get(u['id'], 0),
+                      'act': n(Y) > 0, 'pers': n(Y) > 0 and anios5 >= 4, 'resid': n(Y) == 0 and n(Y - 1) + n(Y - 2) > 0})
+    df = pd.DataFrame(filas)
+    if not len(df):
+        return df, [], None
+    bandera = None
+    if evento == 'malaria':
+        if ambito == 'rural':
+            def foco(r):
+                a = anios_casos.get(r['id'], {})
+                if a.get(Y, 0) > 0:
+                    return 'PER' if all(a.get(y, 0) > 0 for y in (Y - 3, Y - 2, Y - 1)) else 'ACT'
+                if any(a.get(y, 0) > 0 for y in (Y - 3, Y - 2, Y - 1)):
+                    return 'RES'
+                return 'ELI' if r['total'] > 0 else 'SIN'
+            df['clase'] = df.apply(foco, axis=1)
+            cat = FOCOS_MAL
+        else:
+            cat = clases_conteo(f'Casos urbanos {Y - 2}–{Y}', (0, 5, 20, 50), '#b23a48')
+            df['clase'] = df.casos_rec.map(lambda v: _clase_conteo(v, (0, 5, 20, 50)))
+        df['bandera'] = df.pf_Y > 0
+        bandera = f'Foco activo de P. falciparum en {Y}'
+    elif evento == 'apt':
+        cat = clases_conteo(f'Agresiones {Y}', (0, 2, 5, 10), '#8d6e63')
+        df['clase'] = df.casos_Y.map(lambda v: _clase_conteo(v, (0, 2, 5, 10)))
+        df['bandera'] = df.graves > 0
+        bandera = 'Con al menos una exposición grave'
+    elif evento == 'leish' and ambito == 'urbano':
+        y0 = min(anios_datos) if anios_datos else Y - 7
+        cat = clases_conteo(f'Casos urbanos {y0}–{Y}', (0, 2, 5, 10), '#2a6f97')
+        df['clase'] = df.total.map(lambda v: _clase_conteo(v, (0, 2, 5, 10)))
+        df['bandera'] = df.casos_rec > 0
+        bandera = f'Casos {Y - 2}–{Y}'
+    else:  # dengue, leishmaniasis rural y demás eventos: prioridades
+        cat = PRIORIDADES
+        if ambito == 'rural':
+            r = df.loc[df.act, 'casos_rec']  # cuartil superior entre los focos activos
+            q = r.quantile(.75) if len(r) else 0
+            alta = df.pers | (df.act & (df.casos_rec >= q))
+        else:
+            alta = pd.Series(False, index=df.index)
+            for mn, g in df[df.act & df.tasa.notna()].groupby('mun'):
+                t = g.tasa.quantile(2 / 3)
+                alta |= df.index.isin(g.index[g.tasa >= t])
+            if evento == 'dengue':  # San José: estrato Aedes alto o muy alto (MT06)
+                alta |= df.id.map(lambda i: estrato.get(i) in ('Alto', 'Muy alto'))
+        df['clase'] = 'P4'
+        df.loc[df.resid, 'clase'] = 'P3'
+        df.loc[df.act, 'clase'] = 'P2'
+        if ambito == 'rural':  # residual con transmisión repetida (2 o más de los últimos 5 años) sube a media
+            df.loc[df.resid & (df.anios5 >= 2), 'clase'] = 'P2'
+        df.loc[alta, 'clase'] = 'P1'
+        df['bandera'] = df.pers
+        bandera = f'Foco activo persistente (casos {Y} y en 4 o más de {Y - 4}–{Y})'
+    return df, cat, bandera

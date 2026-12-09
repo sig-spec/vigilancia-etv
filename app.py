@@ -163,7 +163,19 @@ def geo_completo():
     capas, cen = capas_gdb()
     if cen:
         g = {**g, 'manzanas': cen}
-    return _ampliar_barrios(g, capas, cen)
+    g = _ampliar_barrios(g, capas, cen)
+    # veredas o resguardos con el municipio escrito como código: se asigna el municipio que contiene su centro
+    tmp = C.Lugares(g)
+    noms = {m_['nombre'] for m_ in C.MUNS}
+    feats = []
+    for f in g['veredas']['features']:
+        p = f['properties']
+        if p.get('mun') not in noms:
+            la, lo = tmp.centros().get(p['id'], (None, None))
+            mu = tmp.punto(la, lo)[0] if la is not None else ''
+            f = {**f, 'properties': {**p, 'mun': mu or p.get('mun')}}
+        feats.append(f)
+    return {**g, 'veredas': {**g['veredas'], 'features': feats}}
 
 
 GEO = geo_completo()
@@ -1297,6 +1309,205 @@ def pagina_encuesta():
         st.download_button('⬇ Índices por barrio/vereda (CSV)', tdf.to_csv(index=False, sep=';').encode('utf-8-sig'), 'indices_larvarios.csv')
 
 
+# =============================================================== MICRO TERRITORIALIZACIÓN
+CRITERIOS_MTZ = {
+    'dengue': ('Aedes aegypti (urbano y peridoméstico)',
+               'Foco activo: casos en el año de corte; persistente: además casos en 4 o más de los últimos 5 años; residual: casos en los 2 años '
+               'anteriores sin casos en el año de corte; histórico: solo casos más antiguos. Rural: prioridad 1 = foco activo persistente o activo en el '
+               'cuartil superior de casos de los últimos 3 años (entre los focos activos); prioridad 2 = activo, o residual con casos en 2 o más de los últimos 5 años; '
+               'prioridad 3 = otros residuales; prioridad 4 = vigilancia (histórico o sin casos). '
+               'Urbano: prioridad 1 = foco activo con tasa anual de los últimos 3 años en el tercio superior de la cabecera o, en San José, estrato '
+               'Aedes alto o muy alto (MT06).'),
+    'malaria': ('Anopheles darlingi y otros Anopheles (criaderos en caños y lagunas)',
+                'Clasificación de focos (Plan Nacional de Eliminación 2025–2031): activo = casos en el año de corte; persistente = además casos en cada uno '
+                'de los 3 años anteriores; residual no activo = casos en los 3 años anteriores sin casos en el año de corte; eliminado = 3 o más años sin casos. '
+                'Pf = P. falciparum + mixta, meta de eliminación. Barrios: casos con procedencia urbana; Anopheles no se mantiene en el casco urbano '
+                'denso, verificar infección en zona rural.'),
+    'leish': ('Lutzomyia spp. (selvático, peridoméstico en bordes de bosque)',
+              'Transmisión selvática y ocupacional: la unidad de intervención es la vereda. Foco activo: casos en el año de corte; persistente: además en 4 '
+              'o más de los últimos 5 años; residual: casos en los 2 años anteriores sin el año de corte. Prioridad 1 = activo persistente o activo con '
+              'carga alta. Los casos con barrio urbano de procedencia suelen infectarse en zona rural: se muestran como referencia para búsqueda de casos '
+              'y educación, no como foco urbano.'),
+    'apt': ('Perro y gato',
+            'Agresiones por animales potencialmente transmisores de rabia por barrio o vereda de procedencia. Exposición según ficha SIVIGILA 300 '
+            '(no exposición, leve, grave). Meta del plan 2025–2031: eliminar la rabia humana transmitida por perros (vacunación canina y felina, '
+            'tenencia responsable, manejo oportuno de exposiciones graves).'),
+}
+EV_MTZ = {'dengue': 'Dengue (210, 220, 580)', 'malaria': 'Malaria (465)', 'leish': 'Leishmaniasis (420, 430, 440)', 'apt': 'Agresiones por animales (300)'}
+
+
+def pagina_mtz():
+    st.markdown('### Micro territorialización PNEET')
+    st.caption('Clasificación de veredas, resguardos y barrios que se recalcula sola con cada cargue de SIVIGILA.')
+    evs = [e for e in EV_MTZ if (CASOS.ev == e).any()] if len(CASOS) else []
+    if not evs:
+        st.warning('No hay casos de SIVIGILA cargados.')
+        return
+    c = st.columns([1.5, 1.8, 1])
+    ev = c[0].selectbox('Evento', evs, format_func=EV_MTZ.get, key='mt_ev')
+    AMB = ['Rural departamental (veredas y resguardos)'] + [f'Casco urbano de {m_["nombre"]}' for m_ in C.MUNS]
+    amb = c[1].selectbox('Ámbito', AMB, key='mt_amb')
+    an = anios_ev(ev)
+    Y = int(c[2].selectbox('Año de corte', [str(a) for a in reversed(an)], key='mt_y'))
+    rural = amb.startswith('Rural')
+    mun = None if rural else amb.replace('Casco urbano de ', '')
+    info = C.EV[ev]
+
+    d = CASOS[(CASOS.ev == ev) & (CASOS.anio <= Y)]
+    d = d[d.u.str.startswith('V:')] if rural else d[d.u.str.startswith('B:')]
+    anios_casos = {u: g.groupby('anio').size().to_dict() for u, g in d.groupby('u')}
+    pf = d[(d.anio == Y) & d.det.isin(['Falciparum', 'Mixta'])].groupby('u').size().to_dict() if ev == 'malaria' else {}
+    graves = d[(d.anio == Y) & d.det.astype(str).str.startswith('Grave')].groupby('u').size().to_dict() if ev == 'apt' else {}
+    if rural:
+        fc = GEO['veredas']
+        unidades = [{'id': f['properties']['id'], 'nombre': f['properties']['nombre'], 'mun': f['properties']['mun'],
+                     'tipo': f['properties'].get('tipo') or 'Vereda'} for f in fc['features']]
+        pob = POB_VER
+        estr = {}
+    else:
+        fc = barrios_mun(mun)
+        if not fc['features']:
+            st.info(f'No hay capa de barrios de {mun}.')
+            return
+        unidades = [{'id': f['properties']['id'], 'nombre': f['properties']['nombre'], 'mun': mun, 'tipo': 'Barrio'} for f in fc['features']]
+        pob = {f['properties']['id']: f['properties'].get('pob') for f in fc['features']}
+        estr = {f['properties']['id']: f['properties'].get('estrato') for f in fc['features']}
+    df, cat, bandera = C.microterritorializar(unidades, anios_casos, Y, ev, 'rural' if rural else 'urbano', pob, estr, pf, graves, an)
+    nom_cat = {k: n for k, n, _ in cat}
+    col_cat = {k: c_ for k, _, c_ in cat}
+    df['Categoría'] = df.clase.map(nom_cat)
+
+    # indicadores por categoría
+    cnt = df.clase.value_counts()
+    k = st.columns(len(cat))
+    for i, (kk, n, c_) in enumerate(cat):
+        kpi(k[i], C.fmt(int(cnt.get(kk, 0))), n.split(': ')[-1], c_ if kk not in ('P4', 'SIN', 'C0') else M.GRIS)
+
+    # mapa
+    m = M.mapa_base()
+    reg = {r.id: r for r in df.itertuples()}
+
+    def tt(p, v):
+        r = reg.get(p['id'])
+        if r is None:
+            return p.get('nombre', '')
+        x = (f"<b>{r.nombre}</b> · {r.tipo} ({r.mun})<br><b>{nom_cat.get(r.clase, '')}</b><br>"
+             f"Casos {Y}: {r.casos_Y} · {Y - 2}–{Y}: {r.casos_rec} · años con casos {Y - 4}–{Y}: {r.anios5}/5")
+        if not rural and r.tasa is not None and not pd.isna(r.tasa):
+            x += f"<br>Tasa anual {Y - 2}–{Y}: {C.fmt(r.tasa, 1)} por 1.000 hab."
+        if ev == 'malaria':
+            x += f"<br>P. falciparum + mixta {Y}: {r.pf_Y}"
+        if ev == 'apt':
+            x += f"<br>Exposiciones graves {Y}: {r.graves}"
+        return x
+    M.coropleta(m, fc, lambda p: reg[p['id']].clase if p['id'] in reg else None, lambda v: col_cat.get(v, '#e6ebf1'), tt, 'Micro territorialización', opac=.8)
+    if rural:
+        M.capas_ref(m, GEO, REF, encendidas=('muni', 'cab'), excluir=('ver', 'bar'), pesadas=('rios',))
+    else:
+        M.capas_ref(m, GEO, REF, encendidas=('muni', 'ver'), excluir=('bar', 'cab'), pesadas=('rios',))
+    cen = LUG.centros()
+    g = folium.FeatureGroup(name=bandera or 'Marca')
+    nb = 0
+    for r in df[df.bandera].itertuples():
+        ll = cen.get(r.id)
+        if ll:
+            folium.CircleMarker(ll, radius=6 if rural else 7, color='#ffffff', weight=2, fill=True, fill_color='#102a43', fill_opacity=1,
+                                tooltip=f'{r.nombre}: {bandera}').add_to(g)
+            nb += 1
+    g.add_to(m)
+    if not rural:  # tasa o casos escritos debajo del barrio
+        for r in df[df.casos_rec > 0].itertuples():
+            ll = cen.get(r.id)
+            if ll is None:
+                continue
+            txt = f'{C.fmt(r.tasa, 1)}' if (ev == 'dengue' and r.tasa is not None and not pd.isna(r.tasa)) else f'{r.casos_rec}'
+            folium.Marker(ll, icon=folium.DivIcon(html=f'<div style="transform:translate(-50%,10px);font:700 10.5px Segoe UI,Arial;color:#102a43;'
+                                                     f'text-shadow:0 0 3px #fff,0 0 3px #fff;white-space:nowrap">{txt}</div>')).add_to(m)
+    M.leyenda(m, f'{info["nombre"]} · {Y}', puntos=[('#102a43', bandera)] if bandera else [],
+              lineas=[(M.AZUL, 'Límite municipal')] + ([('#6b7f95', 'Límite de vereda (contexto rural)')] if not rural else []) + [('#4a90c2', 'Ríos (drenaje doble)')],
+              poligonos=[(c_, n) for _, n, c_ in cat],
+              nota=None if rural else ('Número bajo el barrio: tasa anual por 1.000 hab.' if ev == 'dengue' else f'Número bajo el barrio: casos {Y - 2}–{Y}'))
+    if rural:
+        m.fit_bounds(M.limites(GEO['municipios']))
+    else:
+        m.fit_bounds(M.limites(fc))
+    c1, c2 = st.columns([1.7, 1])
+    with c1:
+        ver_mapa(m, 640, f'm_mtz_{ev}_{rural}')
+    with c2:
+        if ev == 'malaria' and rural:
+            top = df[df.act].sort_values('casos_Y', ascending=False).head(15)
+            st.markdown(f'**Focos activos con más casos en {Y}**')
+            lst = pd.DataFrame({'Unidad': top.nombre, 'Municipio': top.mun, f'Casos {Y}': top.casos_Y, 'Pf': top.pf_Y, 'Clase': top['Categoría']})
+        elif cat is C.PRIORIDADES:
+            top = df[df.clase == 'P1'].sort_values('tasa' if not rural else 'casos_rec', ascending=False)
+            st.markdown(f'**Prioridad 1 ({len(top)})**')
+            lst = pd.DataFrame({'Unidad': top.nombre, 'Municipio': top.mun, f'Casos {Y - 2}–{Y}': top.casos_rec, 'Años con casos': top.anios5.astype(str) + '/5'})
+            if not rural:
+                lst['Tasa x 1.000/año'] = top.tasa.round(1)
+        else:
+            top = df[df.total > 0].sort_values(['casos_Y' if ev == 'apt' else 'casos_rec', 'total'], ascending=False).head(15)
+            st.markdown('**Unidades con más casos**')
+            lst = pd.DataFrame({'Unidad': top.nombre, 'Municipio': top.mun, f'Casos {Y}': top.casos_Y, f'{Y - 2}–{Y}': top.casos_rec, 'Total': top.total})
+            if ev == 'apt':
+                lst['Graves'] = top.graves
+        if len(lst):
+            st.dataframe(lst, hide_index=True, width='stretch', height=560)
+        else:
+            st.caption('Sin unidades en esta categoría.')
+
+    c1, c2 = st.columns([1, 1.2])
+    with c1:
+        if rural:
+            st.markdown('**Unidades rurales por municipio**')
+            pv = pd.crosstab(df.mun, df.clase).reindex(columns=[k_ for k_, _, _ in cat], fill_value=0)
+            pv.columns = [nom_cat[k_].split(': ')[-1].replace('Prioridad ', 'P') for k_ in pv.columns]
+            pv.index.name = 'Municipio'
+            pv['Unidades'] = pv.sum(axis=1)
+            pv.loc['Total'] = pv.sum()
+            st.dataframe(pv, width='stretch')
+        else:
+            st.markdown('**Barrios por categoría**')
+            st.dataframe(pd.DataFrame({'Categoría': [n for _, n, _ in cat], 'Barrios': [int(cnt.get(k_, 0)) for k_, _, _ in cat]}),
+                         hide_index=True, width='stretch')
+    with c2:
+        dd = d.copy()
+        dd['mun_u'] = dd.u.map(LUG.mun_de_unidad)
+        if rural:
+            tab = dd.groupby(['anio', 'mun_u']).size().unstack(fill_value=0).reindex(an[:an.index(Y) + 1] if Y in an else an, fill_value=0)
+            fig = go.Figure([go.Bar(x=[str(a) for a in tab.index], y=tab[mn], name=mn, marker_color=M.PAL[i % len(M.PAL)]) for i, mn in enumerate(tab.columns)])
+            fig.update_layout(barmode='stack')
+            titulo = 'Casos rurales por año (ubicados en vereda)'
+        else:
+            dd = dd[dd.mun_u == mun]
+            ya = dd.groupby('anio').size().reindex(an[:an.index(Y) + 1] if Y in an else an, fill_value=0)
+            fig = go.Figure(go.Bar(x=[str(a) for a in ya.index], y=ya.values, text=ya.values, textposition='outside', marker_color=info['color']))
+            titulo = 'Casos urbanos por año (ubicados en barrio)'
+        grafico(M.estilo_fig(fig, titulo, 330), f'mtz_{ev}_anios')
+
+    exp = df[['nombre', 'tipo', 'mun', 'Categoría', 'casos_Y', 'casos_rec', 'anios5', 'total', 'pob', 'tasa', 'pf_Y', 'graves', 'bandera']].rename(columns={
+        'nombre': 'Unidad', 'tipo': 'Tipo', 'mun': 'Municipio', 'casos_Y': f'Casos {Y}', 'casos_rec': f'Casos {Y - 2}-{Y}', 'anios5': f'Años con casos {Y - 4}-{Y}',
+        'total': 'Casos totales', 'pob': 'Población', 'tasa': f'Tasa anual {Y - 2}-{Y} x 1.000', 'pf_Y': f'Pf {Y}', 'graves': f'Exposiciones graves {Y}',
+        'bandera': bandera or 'Marca'})
+    if ev != 'malaria':
+        exp = exp.drop(columns=[f'Pf {Y}'])
+    if ev != 'apt':
+        exp = exp.drop(columns=[f'Exposiciones graves {Y}'])
+    with st.expander(f'Tabla completa ({len(exp)} unidades)'):
+        st.dataframe(exp, hide_index=True, width='stretch', height=420)
+    nombre_arch = f'MTZ_{ev}_{"rural" if rural else C.norm(mun).replace(" ", "_")}_{Y}.csv'
+    st.download_button('⬇ Micro territorialización (CSV)', exp.to_csv(index=False, sep=';').encode('utf-8-sig'), nombre_arch)
+    vec, crit = CRITERIOS_MTZ[ev]
+    fuentes = d.drop_duplicates('_clave')['_origen'].value_counts().to_dict()
+    st.markdown(f'<p class="nota"><b>Criterios.</b> {crit}<br><b>Vector:</b> {vec}. <b>Fuente:</b> SIVIGILA ({EV_MTZ[ev]}), años '
+                f'{min(an)}–{Y}; población DANE 2026 (barrios) y veredas SISBEN 2020. Se recalcula con cada cargue de SIVIGILA; '
+                f'casos sin vereda o barrio (sin ubicar o solo cabecera) no entran en la clasificación.'
+                + (f' {C.fmt(nb)} unidades con marca.' if nb else '') + '</p>', unsafe_allow_html=True)
+    if ev == 'malaria' and 2025 not in an:
+        st.warning('La base de malaria no trae casos de 2025: con eso ningún foco puede salir "persistente". Cargue el SIVIGILA de malaria de 2025 '
+                   'para que la clasificación quede completa.')
+
+
 # =============================================================== SECTORES ETV POR MUNICIPIO
 def _area_ha(geom):
     """Área aproximada en hectáreas (proyección local)."""
@@ -2126,6 +2337,7 @@ _ini = os.environ.get('ETV_PAGINA', 'casos')  # solo para pruebas
 _pag = [(pagina_tablero, 'Casos', '📍', 'casos'), (pagina_analisis, 'Análisis espacial', '🗺️', 'analisis'),
         (pagina_aedes, 'Aedes · ovitrampas y AGO', '🦟', 'ovitrampas'), (pagina_encuesta, 'Encuesta larvaria', '🪣', 'encuesta'),
         (pagina_sectores, 'Sectores ETV', '🧩', 'sectores'),
+        (pagina_mtz, 'Micro territorialización', '🎯', 'microterritorializacion'),
         (pagina_capas, 'Capas', '🗂️', 'capas'),
         (pagina_cargar, 'Cargar datos', '⬆️', 'cargar')]
 pg = st.navigation([st.Page(f, title=t, icon=i, url_path=u, default=(u == _ini)) for f, t, i, u in _pag], position='top')
