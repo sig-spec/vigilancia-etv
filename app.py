@@ -109,6 +109,24 @@ def geo_ref():
             json.loads((RAIZ / 'ref.json').read_text(encoding='utf-8')))
 
 
+def _firma_capas():
+    """Nombre, tamaño y fecha de los archivos de datos/capas: si cambian (por un cargue nuevo a GitHub), se borra la caché."""
+    try:
+        return tuple((p.name, p.stat().st_size, int(p.stat().st_mtime)) for p in sorted((RAIZ / 'capas').glob('*')))
+    except Exception:
+        return ()
+
+
+@st.cache_resource
+def _firma_guardada():
+    return {'f': None}
+
+
+_fg, _fc = _firma_guardada(), _firma_capas()
+if _fg['f'] is not None and _fg['f'] != _fc:
+    st.cache_data.clear()
+_fg['f'] = _fc
+
 GEO, REF = geo_ref()
 
 

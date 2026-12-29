@@ -41,7 +41,7 @@ def capas_ref(m, geo, ref, encendidas=('muni', 'cab'), excluir=(), pesadas=()):
                        style_function=lambda f: {'color': '#8a9bb0', 'weight': .4, 'fillColor': cl.get(f['properties'].get('nivel'), '#e6ebf1'), 'fillOpacity': .7},
                        tooltip=folium.GeoJsonTooltip(['cod', 'nivel', 'ipm'], aliases=['Manzana', 'Vulnerabilidad', 'IPM %'])).add_to(m)
     if 'sec' not in excluir and ref.get('sectores'):
-        folium.GeoJson(ref['sectores'], name='Sectores ETV (San José, El Retorno, Calamar)', show='sec' in encendidas,
+        folium.GeoJson(ref['sectores'], name='Sectores ETV (cabeceras municipales)', show='sec' in encendidas,
                        style_function=lambda f: {'color': AZUL, 'weight': 2, 'fillColor': PAL[hash(f['properties']['mun'] + str(f['properties']['sector'])) % len(PAL)],
                                                  'fillOpacity': .15},
                        tooltip=folium.GeoJsonTooltip(['mun', 'nombre', 'barrios', 'viviendas', 'riesgo'], aliases=['Municipio', 'Sector', 'Barrios', 'Viviendas', 'Nivel'])).add_to(m)
