@@ -1309,6 +1309,146 @@ def pagina_encuesta():
         st.download_button('⬇ Índices por barrio/vereda (CSV)', tdf.to_csv(index=False, sep=';').encode('utf-8-sig'), 'indices_larvarios.csv')
 
 
+# =============================================================== COLVOL
+@st.cache_data(show_spinner=False)
+def colvol_puntos():
+    p = RAIZ / 'capas' / 'colvol.csv'
+    if not p.exists():
+        return pd.DataFrame(columns=['MUNICIPIO', 'VEREDA', 'ESTADO', 'LAT', 'LON', 'u', 'mun_u'])
+    d = pd.read_csv(p, encoding='utf-8-sig')
+    idx = C.Lugares._indice_pol(C.Lugares, GEO['veredas'], 'id')
+    d['u'] = [sector_de(idx, r.LAT, r.LON, tol_m=300) for r in d.itertuples()]
+    mv = {f['properties']['id']: f['properties']['mun'] for f in GEO['veredas']['features']}
+    d['mun_u'] = d.u.map(mv).fillna(d.MUNICIPIO)
+    return d
+
+
+EST_CV = {'Activo': '#2f7d4f', 'Nuevo': '#005eb0', 'Inactivo': '#9aa5b1'}
+
+
+def pagina_colvol():
+    st.markdown('### Colaboradores voluntarios de malaria (COLVOL)')
+    st.caption('Dónde están los puestos de diagnóstico comunitario y qué veredas con transmisión de malaria siguen sin un colaborador activo.')
+    cv = colvol_puntos()
+    if not len(cv):
+        st.warning('No está la capa de COLVOL (datos/capas/colvol.csv).')
+        return
+    st.markdown('<div class="nota" style="background:#fff6e5;border:1px solid #f0c77a;color:#6b4a00;padding:8px 12px;border-radius:8px">'
+                '<b>Ubicación aproximada.</b> Los puntos están digitalizados de una presentación y ubicados dentro de su vereda, no tomados en campo. '
+                'Sirven para ver distribución y cobertura por vereda, no para medir distancias ni tiempos de desplazamiento.</div>', unsafe_allow_html=True)
+    mal = CASOS[(CASOS.ev == 'malaria') & CASOS.u.str.startswith('V:')]
+    an = sorted(mal.anio.dropna().unique().astype(int).tolist())
+    c = st.columns([1.4, 1.4, 2])
+    MUNN = [m_['nombre'] for m_ in C.MUNS]
+    mun = c[0].selectbox('Municipio', [''] + MUNN, format_func=lambda x: x or 'Todo el departamento', key='cv_mun')
+    PER = ['3'] + [str(a) for a in reversed(an)] + ['todo']
+    per = c[1].selectbox('Casos de malaria', PER, key='cv_per',
+                         format_func=lambda x: 'Últimos 3 años con datos' if x == '3' else 'Todos los años' if x == 'todo' else x)
+    est = c[2].multiselect('Estado del COLVOL', list(EST_CV), default=list(EST_CV), key='cv_est')
+    if per == '3':
+        sel = an[-3:]
+        eti = f'{sel[0]}–{sel[-1]}' if sel else ''
+    elif per == 'todo':
+        sel = an
+        eti = f'{an[0]}–{an[-1]}' if an else ''
+    else:
+        sel = [int(per)]
+        eti = per
+    conteo = mal[mal.anio.isin(sel)].groupby('u').size().to_dict()
+    ver = [f for f in GEO['veredas']['features'] if not mun or f['properties']['mun'] == mun]
+    cvm = cv[(cv.mun_u == mun) if mun else cv.mun_u.notna()]
+    activos = set(cv[cv.ESTADO != 'Inactivo'].u.dropna())
+    alguno = set(cv.u.dropna())
+    con_casos = [f for f in ver if conteo.get(f['properties']['id'])]
+    sin_cv = [f for f in con_casos if f['properties']['id'] not in activos]
+    tot = sum(conteo.get(f['properties']['id'], 0) for f in ver)
+    cub = sum(conteo.get(f['properties']['id'], 0) for f in ver if f['properties']['id'] in activos)
+    n = cvm.ESTADO.value_counts()
+    k = st.columns(5)
+    kpi(k[0], C.fmt(len(cvm)), 'COLVOL registrados' + (f' en {mun}' if mun else ''))
+    kpi(k[1], f"{n.get('Activo', 0)} · {n.get('Nuevo', 0)} · {n.get('Inactivo', 0)}", 'activos · nuevos · inactivos')
+    kpi(k[2], C.fmt(cvm[cvm.ESTADO != 'Inactivo'].u.dropna().nunique()), 'veredas con COLVOL activo o nuevo')
+    kpi(k[3], f'{round(cub / tot * 100)} %' if tot else 's/d', f'de los casos de malaria {eti} ocurrieron en veredas con COLVOL activo')
+    kpi(k[4], C.fmt(len(sin_cv)), f'veredas con casos {eti} sin COLVOL activo', '#b23a48')
+
+    RAMPA = ['#fbe3e1', '#f4b3ad', '#e5766f', '#c8403f', '#8e1b2a']
+    vals = sorted(v for v in (conteo.get(f['properties']['id'], 0) for f in ver) if v > 0)
+    if vals:
+        q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))]
+        cortes = [q(.2), q(.4), q(.6), q(.8), vals[-1]]
+        cortes = [x for i, x in enumerate(cortes) if i == 0 or x > cortes[i - 1]]
+    else:
+        cortes = [1]
+
+    def clase(v):
+        for i, x in enumerate(cortes):
+            if v <= x:
+                return i
+        return len(cortes) - 1
+
+    m = M.mapa_base()
+    fc = {'type': 'FeatureCollection', 'features': ver}
+
+    def tt(p, v):
+        ps = cv[cv.u == p['id']]
+        return (f"<b>{p['nombre']}</b> ({p['mun']})<br>Casos de malaria {eti}: <b>{v or 0}</b><br>"
+                + ('COLVOL: ' + ', '.join(ps.ESTADO) if len(ps) else '<b style="color:#b23a48">Sin COLVOL registrado</b>'))
+    M.coropleta(m, fc, lambda p: conteo.get(p['id'], 0), lambda v: RAMPA[clase(v)] if v else '#ffffff', tt, 'Casos de malaria por vereda', opac=.85)
+    M.capas_ref(m, GEO, REF, encendidas=('muni',), excluir=('ver', 'bar', 'sec', 'mzs'))
+    g = folium.FeatureGroup(name='COLVOL')
+    for r in cvm[cvm.ESTADO.isin(est)].itertuples():
+        nc = conteo.get(r.u, 0) if r.u else 0
+        folium.CircleMarker([r.LAT, r.LON], radius=7, color='#ffffff', weight=2, fill=True, fill_color=EST_CV.get(r.ESTADO, '#555'), fill_opacity=1,
+                            tooltip=f'<b>COLVOL {r.ESTADO.lower()}</b><br>Vereda {r.VEREDA}<br>{r.MUNICIPIO}<br>Casos de malaria {eti}: <b>{nc}</b><br>'
+                                    '<span style="color:#5b6b7c;font-size:11px">Ubicación aproximada dentro de la vereda</span>').add_to(g)
+    g.add_to(m)
+    prev = 0
+    tramos = []
+    for i, x in enumerate(cortes):
+        tramos.append((RAMPA[i], f'{x}' if prev + 1 == x else f'{prev + 1}–{x}'))
+        prev = x
+    M.leyenda(m, f'COLVOL y malaria {eti}', puntos=[(c_, f'COLVOL {s.lower()}') for s, c_ in EST_CV.items()],
+              lineas=[(M.AZUL, 'Límite municipal')], poligonos=tramos + [('#ffffff', 'Sin casos')])
+    m.fit_bounds(M.limites(fc) if mun else M.limites(GEO['municipios']))
+    c1, c2 = st.columns([1.6, 1])
+    with c1:
+        ver_mapa(m, 600, f'm_colvol_{mun}_{per}')
+    with c2:
+        st.markdown('**Veredas con malaria sin COLVOL activo**')
+        gap = pd.DataFrame([{'Vereda': f['properties']['nombre'], 'Municipio': f['properties']['mun'], f'Casos {eti}': conteo[f['properties']['id']],
+                             'COLVOL inactivo': 'Sí' if f['properties']['id'] in alguno else ''} for f in sin_cv])
+        if len(gap):
+            gap = gap.sort_values(f'Casos {eti}', ascending=False)
+            st.dataframe(gap, hide_index=True, width='stretch', height=560,
+                         column_config={f'Casos {eti}': st.column_config.ProgressColumn(f'Casos {eti}', format='%d', min_value=0, max_value=int(gap[f'Casos {eti}'].max()))})
+        else:
+            st.caption('Todas las veredas con casos tienen COLVOL activo.')
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown('**Cobertura por municipio**')
+        filas = []
+        for mn in MUNN:
+            P = cv[cv.mun_u == mn]
+            V = [f for f in GEO['veredas']['features'] if f['properties']['mun'] == mn and conteo.get(f['properties']['id'])]
+            Vc = [f for f in V if f['properties']['id'] in activos]
+            tc = sum(conteo[f['properties']['id']] for f in V)
+            tcc = sum(conteo[f['properties']['id']] for f in Vc)
+            filas.append({'Municipio': mn, 'Activos': int((P.ESTADO == 'Activo').sum()), 'Nuevos': int((P.ESTADO == 'Nuevo').sum()),
+                          'Inactivos': int((P.ESTADO == 'Inactivo').sum()), 'Veredas con casos': len(V), 'Con COLVOL': len(Vc),
+                          '% casos cubiertos': round(tcc / tc * 100) if tc else None})
+        st.dataframe(pd.DataFrame(filas), hide_index=True, width='stretch',
+                     column_config={'% casos cubiertos': st.column_config.NumberColumn(format='%d %%')})
+    with c2:
+        st.markdown('**Listado de COLVOL**')
+        lst = cvm[cvm.ESTADO.isin(est)].assign(Casos=lambda d: d.u.map(lambda u: conteo.get(u, 0) if u else 0))
+        lst = lst[['MUNICIPIO', 'VEREDA', 'ESTADO', 'Casos']].rename(columns={'MUNICIPIO': 'Municipio', 'VEREDA': 'Vereda', 'ESTADO': 'Estado', 'Casos': f'Casos {eti}'})
+        st.dataframe(lst.sort_values(['Municipio', 'Vereda']), hide_index=True, width='stretch', height=380)
+        st.download_button('⬇ Listado COLVOL (CSV)', lst.to_csv(index=False, sep=';').encode('utf-8-sig'), 'COLVOL_malaria_Guaviare.csv')
+    st.markdown('<p class="nota">Fuente: geodatabase PNEET_Guaviare_SSG, capa MAL_COLVOL_puntos_aprox., Secretaría de Salud del Guaviare (EPSG:9377). '
+                'Casos: SIVIGILA 465 cargado en la app, solo los ubicados en vereda o resguardo. La vereda de cada COLVOL se toma por su ubicación '
+                'dentro del polígono (tolerancia 300 m).</p>', unsafe_allow_html=True)
+
+
 # =============================================================== MICRO TERRITORIALIZACIÓN
 CRITERIOS_MTZ = {
     'dengue': ('Aedes aegypti (urbano y peridoméstico)',
@@ -1779,7 +1919,7 @@ def pagina_sectores():
         viv_mz = pd.to_numeric(mz.viviendas, errors='coerce') if len(mz) else pd.Series(dtype=float)
         viv_sec = pd.to_numeric(p.get('viviendas'), errors='coerce')
         # si el conteo por manzana no es creíble (más de 1.000 viviendas en una manzana), se usa el total del sector
-        viv = viv_sec if (len(viv_mz) == 0 or viv_mz.max() > 1000) and pd.notna(viv_sec) else viv_mz.sum()
+        viv = viv_sec if (len(viv_mz) == 0 or viv_mz.notna().sum() == 0 or viv_mz.max() > 1000) and pd.notna(viv_sec) else viv_mz.sum()
         barrios = ', '.join(sorted({b for b in mz.barrio if b})) if len(mz) else p.get('barrios', '')
         cs = CASOS.loc[asig['casos'][asig['casos'] == s].index]
         cs = cs[(cs.ev == ev) & ((cs.anio == anio) if anio else True)]
@@ -2338,6 +2478,7 @@ _pag = [(pagina_tablero, 'Casos', '📍', 'casos'), (pagina_analisis, 'Análisis
         (pagina_aedes, 'Aedes · ovitrampas y AGO', '🦟', 'ovitrampas'), (pagina_encuesta, 'Encuesta larvaria', '🪣', 'encuesta'),
         (pagina_sectores, 'Sectores ETV', '🧩', 'sectores'),
         (pagina_mtz, 'Micro territorialización', '🎯', 'microterritorializacion'),
+        (pagina_colvol, 'COLVOL', '🩸', 'colvol'),
         (pagina_capas, 'Capas', '🗂️', 'capas'),
         (pagina_cargar, 'Cargar datos', '⬆️', 'cargar')]
 pg = st.navigation([st.Page(f, title=t, icon=i, url_path=u, default=(u == _ini)) for f, t, i, u in _pag], position='top')
